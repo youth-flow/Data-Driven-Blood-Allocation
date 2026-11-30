@@ -7,8 +7,8 @@ calibration:
   train_end: 2019-12-28
   held_out_test_year: 2020
   patient_dimension: 17
-  operational_day_dimension: 24
-  day_dimension_with_inventory: 25
+  operational_day_dimension: 22
+  day_dimension_with_inventory: 23
   real_rows_serialized: false
 
 hierarchy:
@@ -47,7 +47,7 @@ mdcev:
   inventory_enters_phi: false
   candidate_interaction_ranks: [0, 1, 2]
   rank_selection: daily_sample_BIC
-  effective_parameter_counts: [60, 100, 138]
+  effective_parameter_counts: [58, 96, 132]
   estimator: closed_form_bounded_mdcev_maximum_likelihood
 
 generation:

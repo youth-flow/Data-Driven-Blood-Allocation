@@ -28,7 +28,7 @@ from dat_study.tabular import PsiFeatures
 
 
 def test_bic_parameter_counts_are_identified_not_factor_coordinates():
-    assert [effective_parameter_count(rank) for rank in (0, 1, 2)] == [60, 100, 138]
+    assert [effective_parameter_count(rank) for rank in (0, 1, 2)] == [58, 96, 132]
 
 
 def test_calendar_is_derived_from_a_generic_day_without_absolute_year():
@@ -56,7 +56,7 @@ def test_bounded_allocator_resource_cap_kkt_and_empty_set():
 
 def test_bounded_likelihood_handles_zero_interior_and_cap_with_finite_gradient():
     patient = np.zeros((3, 17))
-    day = np.zeros((1, 24))
+    day = np.zeros((1, 22))
     y = np.array([0.0, 2.0, 20.0])
     data = PackedMDCEVData.from_arrays(patient, day, y, [50.0], [0, 3])
     model = BoundedMDCEV(rank=2)
@@ -78,7 +78,7 @@ def test_bounded_likelihood_handles_zero_interior_and_cap_with_finite_gradient()
 
 
 def test_cap_survival_and_gamma_algebra_remain_stable_at_extreme_predictors():
-    data = PackedMDCEVData.from_arrays(np.zeros((1, 17)), np.zeros((1, 24)), [20.0], [50.0], [0, 1])
+    data = PackedMDCEVData.from_arrays(np.zeros((1, 17)), np.zeros((1, 22)), [20.0], [50.0], [0, 1])
     for phi_intercept in (-1000.0, 1000.0):
         model = BoundedMDCEV(rank=0)
         with torch.no_grad():
@@ -195,8 +195,8 @@ def _toy_calibration():
         np.where(patient_values.std(0) > 0, patient_values.std(0), 1.0),
         patient_values.mean(0),
         np.where(patient_values.std(0) > 0, patient_values.std(0), 1.0),
-        np.zeros(24),
-        np.ones(24),
+        np.zeros(22),
+        np.ones(22),
         {
             "name": "MDCEV-Based Empirically Calibrated Hierarchical DGP",
             "short_name": "MECH-DGP",
@@ -204,7 +204,7 @@ def _toy_calibration():
             "train_start": "2013-01-18",
             "train_end": "2019-12-28",
             "patient_dimension": 17,
-            "day_dimension": 25,
+            "day_dimension": 23,
             "history_dimension": 8,
             "raw_rows_serialized": False,
         },
@@ -236,7 +236,7 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path)
         assert abs(a.remainder + a.demand - a.inventory) < 1e-8
         assert np.all((a.allocations >= 0) & (a.allocations <= 20))
         np.testing.assert_allclose(a.summary, visible_summaries(a.existing_patients))
-        assert a.all_patients.shape[1] == 17 and a.day_operational.shape == (24,)
+        assert a.all_patients.shape[1] == 17 and a.day_operational.shape == (22,)
     conditional = dgp.simulate_conditional_demand(
         first[0].existing_patients,
         first[0].day_operational,
@@ -258,9 +258,9 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path)
     output = dgp.generate_compact(tmp_path / "synthetic", n_train=4, n_test=2, train_seed=1, test_seed=2)
     data = FoldData(output)
     assert data.metadata()["order_num_dim"] == 17
-    assert data.metadata()["day_feature_dim"] == 25
+    assert data.metadata()["day_feature_dim"] == 23
     assert len(DailySets(data, "train")) == 4 and len(DailySets(data, "eval")) == 2
-    assert PsiFeatures().fit(data).transform(data, data.daily_split("train")).shape == (4, 25)
+    assert PsiFeatures().fit(data).transform(data, data.daily_split("train")).shape == (4, 23)
     assert not list(output.glob("*.raw"))
     manifest = json.loads((output / "generation.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "MDCEV-Based Empirically Calibrated Hierarchical DGP"

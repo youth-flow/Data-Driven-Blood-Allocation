@@ -608,10 +608,8 @@ def candidate_aggregates(rows):
         hct_mean=("hct", "mean"),
         hct_p10=("hct", lambda s: s.quantile(0.1)),
         request_use_sum=("request_use", "sum"),
-        request_use_mean=("request_use", "mean"),
         request_use_p90=("request_use", lambda s: s.quantile(0.9)),
         request_reserve_sum=("request_reserve", "sum"),
-        request_reserve_mean=("request_reserve", "mean"),
         request_reserve_p90=("request_reserve", lambda s: s.quantile(0.9)),
     )
     return result.reset_index()
@@ -805,7 +803,7 @@ def finish_export(
         "temporal": identity,
         "notes": {
             "timing": "Each application is expanded from delta=0 through issue/cancellation, capped at delta=3.",
-            "information_boundary": "data.csv and the 11 patient summaries contain only A- (delta=1,2,3); delta=0 remains in full MDCEV supervision and daily demand.",
+            "information_boundary": "data.csv and the 9 patient summaries contain only A- (delta=1,2,3); delta=0 remains in full MDCEV supervision and daily demand.",
             "blood_amounts": "Request values >=100 are divided by 200; both request fields and issue quantity are capped at 20 U before all other processing.",
             "D": "Daily demand is the exact sum of processed patient issue quantities in the delta=0..3 panel.",
             "inventory": "Opening stock independently reconstructed. Missing departures use expiry as an approximation, not as an observed departure.",

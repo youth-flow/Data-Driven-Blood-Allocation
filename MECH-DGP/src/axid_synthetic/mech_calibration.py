@@ -50,10 +50,8 @@ SUMMARY_FEATURES = [
     "hct_mean",
     "hct_p10",
     "request_use_sum",
-    "request_use_mean",
     "request_use_p90",
     "request_reserve_sum",
-    "request_reserve_mean",
     "request_reserve_p90",
 ]
 HISTORY_FEATURES = [
@@ -679,7 +677,7 @@ class MECHCalibration:
         if schema.get("order_num_cols") != PATIENT_FEATURES:
             raise ValueError("Processed patient contract is not the agreed 17-dimensional mapping")
         if schema.get("day_feature_cols") != DAY_OPERATIONAL_FEATURES:
-            raise ValueError("Processed day contract is not the agreed 24 operational features plus inventory")
+            raise ValueError("Processed day contract is not the agreed 22 operational features plus inventory")
         daily = pd.read_csv(processed / "daily_features.csv", parse_dates=["decision_day"])
         full_name = schema.get("mdcev_patient_day_table", "mdcev_patient_days.csv")
         full_path = processed / full_name
@@ -792,7 +790,7 @@ class MECHCalibration:
 
 
 def visible_summaries(patient_features: np.ndarray) -> np.ndarray:
-    """Derive, rather than independently generate, the 11 visible-set summaries."""
+    """Derive, rather than independently generate, the 9 visible-set summaries."""
     values = np.asarray(patient_features, float)
     if values.ndim != 2 or values.shape[1] != len(PATIENT_FEATURES):
         raise ValueError("Expected an n x 17 visible-patient matrix")
@@ -807,10 +805,8 @@ def visible_summaries(patient_features: np.ndarray) -> np.ndarray:
             hct.mean(),
             np.quantile(hct, 0.1),
             use.sum(),
-            use.mean(),
             np.quantile(use, 0.9),
             reserve.sum(),
-            reserve.mean(),
             np.quantile(reserve, 0.9),
         ],
         dtype=float,

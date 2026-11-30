@@ -5,7 +5,7 @@ It implements the terminal structural layer of the MDCEV-Based Empirically
 Calibrated Hierarchical DGP:
 
 * 17 standardized patient covariates in ``log(gamma)``;
-* 17 patient and 24 operational-day covariates in ``log(phi)``;
+* 17 patient and 22 operational-day covariates in ``log(phi)``;
 * a rank-0, rank-1, or rank-2 patient-by-day interaction;
 * a centred, unit-scale Gumbel disturbance; and
 * the common inventory target ``G=280`` and patient allocation bound ``20 U``.
@@ -28,7 +28,7 @@ from torch import nn
 
 
 PATIENT_DIM = 17
-OPERATIONAL_DAY_DIM = 24
+OPERATIONAL_DAY_DIM = 22
 COMMON_TARGET = 280.0
 PATIENT_CAP = 20.0
 GUMBEL_LOCATION = -float(np.euler_gamma)
@@ -43,7 +43,7 @@ def effective_parameter_count(
 
     A rank-``r`` ``p x q`` matrix has ``r(p+q-r)`` degrees of freedom even
     though its factorized representation allocates ``r(p+q)`` coordinates.
-    Thus the default rank-0/1/2 models have 60/100/138 effective parameters.
+    Thus the default rank-0/1/2 models have 58/96/132 effective parameters.
     """
 
     rank, patient_dim, day_dim = int(rank), int(patient_dim), int(day_dim)
@@ -61,7 +61,7 @@ class PackedMDCEVData:
 
     ``patient`` and ``y`` are concatenated by day.  ``offsets`` has length
     ``T+1`` and identifies each day's half-open patient interval.  ``day``
-    excludes inventory: its 24 coordinates are the operational covariates
+    excludes inventory: its 22 coordinates are the operational covariates
     allowed to enter phi; inventory enters only the resource
     constraint.
     """

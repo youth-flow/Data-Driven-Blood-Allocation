@@ -45,6 +45,8 @@ def test_visible_patient_aggregates_exclude_same_day_delta_zero():
     assert result["hb_mean"] == 110.0
     assert result["request_use_sum"] == 6.0
     assert result["request_reserve_sum"] == 4.0
+    assert "request_use_mean" not in result.index
+    assert "request_reserve_mean" not in result.index
 
 
 def test_negated_transfusion_history_is_not_a_positive_exposure():

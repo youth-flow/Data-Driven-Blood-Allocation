@@ -379,7 +379,7 @@ class MECHDGP:
         if existing_patients.ndim != 2 or existing_patients.shape[1] != len(PATIENT_FEATURES):
             raise ValueError("Conditional simulation requires the visible n x 17 patient set")
         if day_operational.shape != (len(DAY_OPERATIONAL_FEATURES),) or not inventory > 0:
-            raise ValueError("Conditional simulation requires one 24-dimensional day state and positive inventory")
+            raise ValueError("Conditional simulation requires one 22-dimensional day state and positive inventory")
         if min(int(draws), int(chunk_paths)) <= 0:
             raise ValueError("Positive conditional path counts are required")
         rng = np.random.default_rng(seed)
