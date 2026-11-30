@@ -49,15 +49,16 @@ python scripts/run_new_study.py summarize --run <run-id-or-path>
 MECH-DGP 只承担合成预训练数据的生成，不作为合成性能试验。
 
 1. `calibrate`：用真实训练期校准患者层、日级层和相关结构。
-2. `fit-mdcev`：固定 MDCEV `rank=2`、`kappa=1`，并与结构系数联合极大似然估计
-   Gumbel 误差尺度 `sigma`；禁止沿用固定单位尺度。
+2. `fit-mdcev`：固定 MDCEV `rank=2`、`kappa=1`，并与结构系数联合边际极大似然估计
+   患者Gumbel尺度 `sigma` 与共享日级Normal冲击尺度 `tau`；日级积分固定为101节点
+   Gauss-Hermite quadrature。
 3. `generate`：一次生成 262,144 个预训练日和 4,096 个独立诊断日，五种结构共同复用。
 4. `pretrain`：DAT、No-SA、No-State-Patient、Mean-Pool、Sum-Pool 各自固定 4,096 个优化步，
    保存五个结构匹配的 DAT 基座检查点。
 
-MDCEV-PTO 的条件蒙特卡洛固定为 2,048 条路径，每块 256 条，并使用训练期MLE得到的同一个
-`sigma`；这两个路径数是算法预算，不参与调参。MDCEV参数文件、合成数据、DAT预训练检查点与
-真实实验记录均保存 `sigma` 和MDCEV参数文件散列，旧的单位尺度产物不能复用。
+MDCEV-PTO 的条件蒙特卡洛固定为 2,048 条路径，每块 256 条；每条路径抽取一个所有患者共享的
+日级冲击，再独立抽取患者扰动。这两个路径数是算法预算，不参与调参。MDCEV参数文件、合成数据、
+DAT预训练检查点与真实实验记录均保存 `sigma`、`tau` 和MDCEV参数文件散列，旧产物不能复用。
 真实数据的主迁移方法为 LoRA；全参数微调和仅合成训练只作为 P2 消融。
 
 DAT 固定为宽度 64、4 头、1 层患者 self-attention 和 1 层状态-患者 cross-attention；患者编码器为

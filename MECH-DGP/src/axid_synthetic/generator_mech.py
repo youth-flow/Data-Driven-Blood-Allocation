@@ -20,9 +20,11 @@ import torch
 from .mdcev_ech import (
     BoundedMDCEV,
     COMMON_TARGET,
+    GAUSS_HERMITE_NODES,
     PATIENT_CAP,
     PackedMDCEVData,
     draw_centered_gumbel,
+    draw_day_shock,
     fit_bounded_mdcev_candidates,
 )
 from .mech_calibration import (
@@ -71,10 +73,13 @@ class MECHMDCEVFit:
     cap: float = PATIENT_CAP
     gumbel_scale: float = 1.0
     gumbel_scale_mode: str = "fixed_unit"
+    day_shock_scale: float = 0.0
+    day_shock_scale_mode: str = "fixed_zero"
 
     @classmethod
     def from_rank_fits(cls, selected, fits, calibration_fingerprint: str) -> "MECHMDCEVFit":
         scales = {fit.rank: float(fit.gumbel_scale) for fit in fits}
+        day_scales = {fit.rank: float(fit.day_shock_scale) for fit in fits}
         return cls(
             selected.rank,
             {name: tensor.detach().cpu().numpy() for name, tensor in selected.state_dict.items()},
@@ -88,6 +93,10 @@ class MECHMDCEVFit:
                     "gradient_inf": fit.gradient_inf,
                     "gumbel_scale": scales[fit.rank],
                     "gumbel_scale_near_boundary": bool(fit.gumbel_scale_near_boundary),
+                    "day_shock_scale": day_scales[fit.rank],
+                    "day_shock_variance": day_scales[fit.rank] ** 2,
+                    "day_shock_scale_near_zero": bool(fit.day_shock_scale_near_zero),
+                    "day_shock_scale_near_upper_boundary": bool(fit.day_shock_scale_near_upper_boundary),
                     "converged": fit.converged,
                 }
                 for fit in fits
@@ -95,6 +104,8 @@ class MECHMDCEVFit:
             calibration_fingerprint,
             gumbel_scale=scales[selected.rank],
             gumbel_scale_mode="estimated_mle",
+            day_shock_scale=day_scales[selected.rank],
+            day_shock_scale_mode="normal_estimated_mle",
         )
 
     def build_model(self, dtype: torch.dtype = torch.float64) -> BoundedMDCEV:
@@ -103,9 +114,8 @@ class MECHMDCEVFit:
         current = model.state_dict()
         unexpected = set(state) - set(current)
         missing = set(current) - set(state)
-        # Artifacts produced before error-scale estimation have no
-        # gumbel_scale_logit coordinate; the old protocol fixed sigma=1.
-        if unexpected or missing - {"gumbel_scale_logit"}:
+        # Earlier artifacts may omit one or both disturbance coordinates.
+        if unexpected or missing - {"gumbel_scale_logit", "day_shock_scale_logit"}:
             raise ValueError(f"MDCEV state mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
         current.update(state)
         model.load_state_dict(current)
@@ -124,6 +134,16 @@ class MECHMDCEVFit:
             raise ValueError("MDCEV Gumbel scale metadata and model state disagree")
         if self.gumbel_scale_mode not in {"fixed_unit", "estimated_mle"}:
             raise ValueError("Unknown MDCEV Gumbel scale mode")
+        fitted_day_scale = float(self.build_model().day_shock_scale.detach().cpu())
+        if self.day_shock_scale_mode == "normal_estimated_mle":
+            if (
+                not np.isfinite(self.day_shock_scale)
+                or self.day_shock_scale <= 0
+                or not np.isclose(fitted_day_scale, self.day_shock_scale, rtol=1e-10, atol=1e-12)
+            ):
+                raise ValueError("MDCEV day-shock scale metadata and model state disagree")
+        elif self.day_shock_scale_mode != "fixed_zero" or self.day_shock_scale != 0:
+            raise ValueError("Unknown or inconsistent MDCEV day-shock mode")
         arrays = {f"state__{name}": value for name, value in self.state.items()}
         arrays["metadata"] = np.asarray(
             json.dumps(
@@ -139,7 +159,12 @@ class MECHMDCEVFit:
                     "operational_day_dimension": len(DAY_OPERATIONAL_FEATURES),
                     "gumbel_scale": fitted_scale,
                     "gumbel_scale_mode": self.gumbel_scale_mode,
-                    "artifact_version": 2,
+                    "day_shock_distribution": "normal_mean_zero",
+                    "day_shock_scale": self.day_shock_scale,
+                    "day_shock_variance": self.day_shock_scale**2,
+                    "day_shock_scale_mode": self.day_shock_scale_mode,
+                    "gauss_hermite_nodes": GAUSS_HERMITE_NODES,
+                    "artifact_version": 3,
                 },
                 separators=(",", ":"),
             )
@@ -167,19 +192,37 @@ class MECHMDCEVFit:
         mode = str(metadata.get("gumbel_scale_mode", "fixed_unit"))
         if not np.isfinite(scale) or scale <= 0 or mode not in {"fixed_unit", "estimated_mle"}:
             raise ValueError("Invalid MDCEV Gumbel scale metadata")
+        day_scale = float(metadata.get("day_shock_scale", 0.0))
+        day_mode = str(metadata.get("day_shock_scale_mode", "fixed_zero"))
+        if not np.isfinite(day_scale) or day_scale < 0:
+            raise ValueError("Invalid MDCEV day-shock scale metadata")
+        if day_mode == "normal_estimated_mle" and day_scale <= 0:
+            raise ValueError("Estimated MDCEV day-shock scale must be positive")
+        if day_mode == "normal_estimated_mle" and int(metadata.get("gauss_hermite_nodes", -1)) != GAUSS_HERMITE_NODES:
+            raise ValueError("MDCEV artifact uses an incompatible Gauss-Hermite rule")
+        if day_mode == "fixed_zero" and day_scale != 0:
+            raise ValueError("Fixed-zero MDCEV day shock must have zero scale")
+        if day_mode not in {"fixed_zero", "normal_estimated_mle"}:
+            raise ValueError("Invalid MDCEV day-shock mode")
         fitted = cls(
-            int(metadata["selected_rank"]),
-            state,
-            list(metadata["diagnostics"]),
-            fingerprint,
-            float(metadata["target"]),
-            float(metadata["cap"]),
-            scale,
-            mode,
+            selected_rank=int(metadata["selected_rank"]),
+            state=state,
+            diagnostics=list(metadata["diagnostics"]),
+            calibration_fingerprint=fingerprint,
+            target=float(metadata["target"]),
+            cap=float(metadata["cap"]),
+            gumbel_scale=scale,
+            gumbel_scale_mode=mode,
+            day_shock_scale=day_scale,
+            day_shock_scale_mode=day_mode,
         )
         state_scale = float(fitted.build_model().gumbel_scale.detach().cpu())
         if not np.isclose(state_scale, scale, rtol=1e-10, atol=1e-12):
             raise ValueError("MDCEV Gumbel scale metadata and model state disagree")
+        if day_mode == "normal_estimated_mle":
+            state_day_scale = float(fitted.build_model().day_shock_scale.detach().cpu())
+            if not np.isclose(state_day_scale, day_scale, rtol=1e-10, atol=1e-12):
+                raise ValueError("MDCEV day-shock scale metadata and model state disagree")
         return fitted
 
 
@@ -358,8 +401,13 @@ class MECHDGP:
                     torch.as_tensor(row_day, dtype=torch.float64),
                 )
             epsilon = draw_centered_gumbel(rng, len(all_patients), scale=self.mdcev_fit.gumbel_scale)
+            day_shock = (
+                draw_day_shock(rng, size, self.mdcev_fit.day_shock_scale)
+                if self.mdcev_fit.day_shock_scale_mode == "normal_estimated_mle"
+                else np.zeros(size, dtype=float)
+            )
             gamma = np.exp(log_gamma.numpy())
-            phi = np.exp(deterministic_log_phi.numpy() + epsilon)
+            phi = np.exp(deterministic_log_phi.numpy() + np.repeat(day_shock, all_counts) + epsilon)
             if not np.isfinite(gamma).all() or not np.isfinite(phi).all():
                 raise RuntimeError("Fitted MDCEV parameters generated a non-finite scale")
         else:
@@ -454,8 +502,14 @@ class MECHDGP:
                     torch.as_tensor(row_day, dtype=torch.float64),
                 )
             gamma = np.exp(log_gamma.numpy())
+            day_shock = (
+                draw_day_shock(rng, paths, self.mdcev_fit.day_shock_scale)
+                if self.mdcev_fit.day_shock_scale_mode == "normal_estimated_mle"
+                else np.zeros(paths, dtype=float)
+            )
             phi = np.exp(
                 deterministic_log_phi.numpy()
+                + np.repeat(day_shock, counts)
                 + draw_centered_gumbel(rng, len(all_patients), scale=self.mdcev_fit.gumbel_scale)
             )
             _, remainder, _ = _allocate_bounded_batch(
@@ -624,6 +678,11 @@ class MECHDGP:
                 "mdcev_rank": self.mdcev_fit.selected_rank,
                 "gumbel_scale": self.mdcev_fit.gumbel_scale,
                 "gumbel_scale_mode": self.mdcev_fit.gumbel_scale_mode,
+                "day_shock_distribution": "normal_mean_zero",
+                "day_shock_scale": self.mdcev_fit.day_shock_scale,
+                "day_shock_variance": self.mdcev_fit.day_shock_scale**2,
+                "day_shock_scale_mode": self.mdcev_fit.day_shock_scale_mode,
+                "gauss_hermite_nodes": GAUSS_HERMITE_NODES,
                 "G": self.mdcev_fit.target,
                 "patient_cap": self.mdcev_fit.cap,
                 "patient_count_support": "training_max_top_code",

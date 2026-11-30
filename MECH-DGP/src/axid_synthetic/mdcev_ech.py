@@ -6,13 +6,15 @@ Calibrated Hierarchical DGP:
 * 17 standardized patient covariates in ``log(gamma)``;
 * 17 patient and 22 operational-day covariates in ``log(phi)``;
 * a rank-2 patient-by-day interaction in the current study protocol;
-* a centred Gumbel disturbance with an estimated positive scale; and
+* a centred Gumbel disturbance with an estimated positive scale;
+* a mean-zero Normal shock shared by every patient on a day; and
 * the common inventory target ``G=280`` and patient allocation bound ``20 U``.
 
 The outside good has no random disturbance.  Consequently, observed daily
-allocations identify the shadow price as ``lambda=G/(I-sum(Y))`` and the
-bounded-MDCEV likelihood is closed form.  Estimation therefore does not solve
-the allocation problem inside each optimizer iteration.
+allocations identify the shadow price as ``lambda=G/(I-sum(Y))``.  Conditional
+on the shared day shock the bounded-MDCEV likelihood is closed form; the day
+shock is integrated by 101-node Gauss-Hermite quadrature.  Estimation therefore
+does not solve the allocation problem inside each optimizer iteration.
 """
 
 from __future__ import annotations
@@ -33,6 +35,11 @@ PATIENT_CAP = 20.0
 GUMBEL_LOCATION = -float(np.euler_gamma)
 GUMBEL_SCALE_LOWER = 0.05
 GUMBEL_SCALE_UPPER = 2.0
+DAY_SHOCK_SCALE_LOWER = 1e-4
+DAY_SHOCK_SCALE_UPPER = 2.0
+GAUSS_HERMITE_NODES = 101
+_GH_NODES, _GH_WEIGHTS = np.polynomial.hermite.hermgauss(GAUSS_HERMITE_NODES)
+_GH_LOG_WEIGHTS = np.log(_GH_WEIGHTS) - 0.5 * math.log(math.pi)
 
 
 def effective_parameter_count(
@@ -44,8 +51,9 @@ def effective_parameter_count(
 
     A rank-``r`` ``p x q`` matrix has ``r(p+q-r)`` degrees of freedom even
     though its factorized representation allocates ``r(p+q)`` coordinates.
-    The final degree of freedom is the estimated Gumbel scale.  Thus the
-    default rank-0/1/2 models have 59/97/133 effective parameters.
+    The final two degrees of freedom are the estimated patient-level Gumbel
+    scale and shared day-shock scale.  Thus the default rank-0/1/2 models
+    have 60/98/134 effective parameters.
     """
 
     rank, patient_dim, day_dim = int(rank), int(patient_dim), int(day_dim)
@@ -54,8 +62,8 @@ def effective_parameter_count(
     gamma = 1 + patient_dim
     phi_main = 1 + patient_dim + day_dim
     interaction = rank * (patient_dim + day_dim - rank)
-    gumbel_scale = 1
-    return gamma + phi_main + interaction + gumbel_scale
+    disturbance_scales = 2
+    return gamma + phi_main + interaction + disturbance_scales
 
 
 @dataclass(frozen=True)
@@ -138,6 +146,18 @@ def _segment_sum(values: torch.Tensor, index: torch.Tensor, count: int) -> torch
     return result
 
 
+def _segment_sum_rows(values: torch.Tensor, index: torch.Tensor, count: int) -> torch.Tensor:
+    """Segment each row of a two-dimensional tensor by the same index."""
+
+    if values.ndim != 2:
+        raise ValueError("Row-wise segment sums require a two-dimensional tensor")
+    result = values.new_zeros((values.shape[0], count))
+    if values.numel():
+        expanded = index.unsqueeze(0).expand(values.shape[0], -1)
+        result.scatter_add_(1, expanded, values)
+    return result
+
+
 def _segment_logsumexp(values: torch.Tensor, index: torch.Tensor, count: int) -> torch.Tensor:
     """Segmented log-sum-exp, returning ``-inf`` for empty segments."""
     maximum = values.new_full((count,), -torch.inf)
@@ -198,6 +218,9 @@ class BoundedMDCEV(nn.Module):
         unit_probability = (1.0 - GUMBEL_SCALE_LOWER) / (GUMBEL_SCALE_UPPER - GUMBEL_SCALE_LOWER)
         unit_logit = math.log(unit_probability / (1.0 - unit_probability))
         self.gumbel_scale_logit = nn.Parameter(torch.tensor(unit_logit, dtype=dtype))
+        day_probability = (0.25 - DAY_SHOCK_SCALE_LOWER) / (DAY_SHOCK_SCALE_UPPER - DAY_SHOCK_SCALE_LOWER)
+        day_logit = math.log(day_probability / (1.0 - day_probability))
+        self.day_shock_scale_logit = nn.Parameter(torch.tensor(day_logit, dtype=dtype))
         if self.rank:
             self.interaction_patient = nn.Parameter(torch.zeros(self.patient_dim, self.rank, dtype=dtype))
             self.interaction_day = nn.Parameter(torch.zeros(self.day_dim, self.rank, dtype=dtype))
@@ -227,11 +250,28 @@ class BoundedMDCEV(nn.Module):
         self.gumbel_scale_logit.fill_(math.log(probability / (1.0 - probability)))
 
     @property
+    def day_shock_scale(self) -> torch.Tensor:
+        """Estimated standard deviation of the mean-zero shared day shock."""
+
+        span = DAY_SHOCK_SCALE_UPPER - DAY_SHOCK_SCALE_LOWER
+        return DAY_SHOCK_SCALE_LOWER + span * torch.sigmoid(self.day_shock_scale_logit)
+
+    @torch.no_grad()
+    def set_day_shock_scale(self, value: float) -> None:
+        """Set a valid deterministic optimizer starting value."""
+
+        value = float(value)
+        if not DAY_SHOCK_SCALE_LOWER < value < DAY_SHOCK_SCALE_UPPER:
+            raise ValueError("Initial day-shock scale must lie inside its bounds")
+        probability = (value - DAY_SHOCK_SCALE_LOWER) / (DAY_SHOCK_SCALE_UPPER - DAY_SHOCK_SCALE_LOWER)
+        self.day_shock_scale_logit.fill_(math.log(probability / (1.0 - probability)))
+
+    @property
     def allocated_parameter_count(self) -> int:
         return sum(parameter.numel() for parameter in self.parameters())
 
     def reset_parameters(self, seed: int = 0, scale: float = 0.02) -> None:
-        """Deterministic small initialization with unit initial Gumbel scale."""
+        """Deterministic small initialization for both disturbance scales."""
 
         generator = torch.Generator(device=self.gamma_patient.device)
         generator.manual_seed(int(seed))
@@ -242,6 +282,7 @@ class BoundedMDCEV(nn.Module):
             self.gamma_intercept.zero_()
             self.phi_intercept.zero_()
             self.set_gumbel_scale(1.0)
+            self.set_day_shock_scale(0.25)
 
     def interaction_matrix(self) -> torch.Tensor:
         if not self.rank:
@@ -317,7 +358,7 @@ class BoundedMDCEV(nn.Module):
         cap: float = PATIENT_CAP,
         tolerance: float = 1e-8,
     ) -> torch.Tensor:
-        """Closed-form likelihood contribution for one observed day."""
+        """Marginal likelihood contribution for one observed day."""
 
         if y.shape != (len(patient),):
             raise ValueError("Observed allocations are not aligned with patients")
@@ -337,23 +378,26 @@ class BoundedMDCEV(nn.Module):
             reduction="sum",
         )
 
-    def log_likelihood(
+    def _conditional_daily_log_likelihood(
         self,
         data: PackedMDCEVData,
+        shock_nodes: torch.Tensor,
         *,
         target: float = COMMON_TARGET,
         cap: float = PATIENT_CAP,
         tolerance: float = 1e-8,
-        reduction: str = "sum",
     ) -> torch.Tensor:
-        """Vectorized closed-form bounded-MDCEV log likelihood.
+        """Daily joint likelihood conditional on each common-shock node.
 
-        The three patient sets are ``Z={Y=0}``, ``M={0<Y<cap}``, and
-        ``B={Y=cap}``.  Only ``M`` enters the Jacobian.  The outside remainder
-        must be strictly positive for every included day.
+        Rows index common shock values and columns index days.  The zero,
+        interior and upper-bound contributions retain the closed-form MDCEV
+        likelihood; the daily Jacobian is independent of the shared shock.
         """
 
         data = data.validated()
+        shock_nodes = torch.as_tensor(shock_nodes, dtype=data.patient.dtype, device=data.patient.device).reshape(-1)
+        if not len(shock_nodes) or not bool(torch.isfinite(shock_nodes).all()):
+            raise ValueError("At least one finite common day-shock node is required")
         if data.patient.shape[1] != self.patient_dim or data.day.shape[1] != self.day_dim:
             raise ValueError("Packed data dimensions do not match this model")
         if target <= 0 or cap <= 0 or tolerance < 0:
@@ -369,37 +413,100 @@ class BoundedMDCEV(nn.Module):
             raise ValueError("Observed allocations require positive inventory remainder")
         shadow_price = float(target) / remainder
 
-        if data.n_patients:
-            row_day = data.day[day_index]
-            log_gamma, v = self.log_parameters(data.patient, row_day)
-            log_y = torch.where(data.y > 0, torch.log(data.y), -torch.inf)
-            log_gamma_plus_y = torch.logaddexp(log_gamma, log_y)
-            e = torch.log(shadow_price[day_index]) + log_gamma_plus_y - log_gamma - v
-            scale = self.gumbel_scale
-            log_scale = torch.log(scale)
-            z = e / scale + float(np.euler_gamma)
-            at_cap = data.y >= cap - tolerance
-            zero = data.y <= tolerance
-            interior = ~(zero | at_cap)
+        if not data.n_patients:
+            return data.inventory.new_zeros((len(shock_nodes), data.n_days))
 
-            row_contribution = torch.empty_like(z)
-            not_cap = ~at_cap
-            if bool(not_cap.any()):
-                ordinary_z = z[not_cap]
-                is_interior = interior[not_cap].to(z.dtype)
-                row_contribution[not_cap] = -torch.exp(-ordinary_z) - is_interior * ordinary_z - is_interior * log_scale
-            if bool(at_cap.any()):
-                row_contribution[at_cap] = _log_gumbel_survival(z[at_cap])
-            daily_rows = _segment_sum(row_contribution, day_index, data.n_days)
+        row_day = data.day[day_index]
+        log_gamma, v = self.log_parameters(data.patient, row_day)
+        log_y = torch.where(data.y > 0, torch.log(data.y), -torch.inf)
+        log_gamma_plus_y = torch.logaddexp(log_gamma, log_y)
+        e = torch.log(shadow_price[day_index]) + log_gamma_plus_y - log_gamma - v
+        scale = self.gumbel_scale
+        log_scale = torch.log(scale)
+        z = (e.unsqueeze(0) - shock_nodes.unsqueeze(1)) / scale + float(np.euler_gamma)
+        at_cap = data.y >= cap - tolerance
+        zero = data.y <= tolerance
+        interior = ~(zero | at_cap)
 
-            interior_log_scale = torch.where(interior, log_gamma_plus_y, -torch.inf)
-            jacobian_negative = _segment_sum(torch.where(interior, log_gamma_plus_y, 0.0), day_index, data.n_days)
-            jacobian_log_scale = _segment_logsumexp(interior_log_scale, day_index, data.n_days)
-            log_jacobian = -jacobian_negative + torch.nn.functional.softplus(jacobian_log_scale - torch.log(remainder))
-            daily = daily_rows + log_jacobian
+        row_contribution = torch.empty_like(z)
+        not_cap = ~at_cap
+        if bool(not_cap.any()):
+            ordinary_z = z[:, not_cap]
+            is_interior = interior[not_cap].to(z.dtype).unsqueeze(0)
+            row_contribution[:, not_cap] = (
+                -torch.exp(-ordinary_z) - is_interior * ordinary_z - is_interior * log_scale
+            )
+        if bool(at_cap.any()):
+            row_contribution[:, at_cap] = _log_gumbel_survival(z[:, at_cap])
+        daily_rows = _segment_sum_rows(row_contribution, day_index, data.n_days)
+
+        interior_log_scale = torch.where(interior, log_gamma_plus_y, -torch.inf)
+        jacobian_negative = _segment_sum(torch.where(interior, log_gamma_plus_y, 0.0), day_index, data.n_days)
+        jacobian_log_scale = _segment_logsumexp(interior_log_scale, day_index, data.n_days)
+        log_jacobian = -jacobian_negative + torch.nn.functional.softplus(jacobian_log_scale - torch.log(remainder))
+        return daily_rows + log_jacobian.unsqueeze(0)
+
+    def conditional_log_likelihood(
+        self,
+        data: PackedMDCEVData,
+        *,
+        day_shock: float | torch.Tensor = 0.0,
+        target: float = COMMON_TARGET,
+        cap: float = PATIENT_CAP,
+        tolerance: float = 1e-8,
+        reduction: str = "sum",
+    ) -> torch.Tensor:
+        """Closed-form likelihood conditional on one fixed shared shock."""
+
+        shock = torch.as_tensor(day_shock, dtype=data.patient.dtype, device=data.patient.device)
+        if shock.numel() != 1:
+            raise ValueError("conditional_log_likelihood accepts one scalar day shock")
+        daily = self._conditional_daily_log_likelihood(
+            data,
+            shock.reshape(1),
+            target=target,
+            cap=cap,
+            tolerance=tolerance,
+        ).squeeze(0)
+        if reduction == "none":
+            return daily
+        if reduction == "sum":
+            return daily.sum()
+        if reduction == "mean":
+            return daily.mean()
+        raise ValueError("reduction must be 'none', 'sum', or 'mean'")
+
+    def log_likelihood(
+        self,
+        data: PackedMDCEVData,
+        *,
+        target: float = COMMON_TARGET,
+        cap: float = PATIENT_CAP,
+        tolerance: float = 1e-8,
+        reduction: str = "sum",
+        quadrature_nodes: int = GAUSS_HERMITE_NODES,
+    ) -> torch.Tensor:
+        """Marginal likelihood after integrating the shared Normal shock."""
+
+        quadrature_nodes = int(quadrature_nodes)
+        if quadrature_nodes < 3:
+            raise ValueError("At least three Gauss-Hermite nodes are required")
+        if quadrature_nodes == GAUSS_HERMITE_NODES:
+            nodes_array, log_weights_array = _GH_NODES, _GH_LOG_WEIGHTS
         else:
-            daily = data.inventory.new_zeros(data.n_days)
-
+            nodes_array, weights_array = np.polynomial.hermite.hermgauss(quadrature_nodes)
+            log_weights_array = np.log(weights_array) - 0.5 * math.log(math.pi)
+        nodes = torch.as_tensor(nodes_array, dtype=data.patient.dtype, device=data.patient.device)
+        log_weights = torch.as_tensor(log_weights_array, dtype=data.patient.dtype, device=data.patient.device)
+        shock_nodes = math.sqrt(2.0) * self.day_shock_scale * nodes
+        conditional = self._conditional_daily_log_likelihood(
+            data,
+            shock_nodes,
+            target=target,
+            cap=cap,
+            tolerance=tolerance,
+        )
+        daily = torch.logsumexp(conditional + log_weights.unsqueeze(1), dim=0)
         if reduction == "none":
             return daily
         if reduction == "sum":
@@ -420,6 +527,19 @@ def draw_centered_gumbel(
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("Gumbel scale must be finite and positive")
     return rng.gumbel(GUMBEL_LOCATION * scale, scale, size=size)
+
+
+def draw_day_shock(
+    rng: np.random.Generator,
+    size: int | tuple[int, ...],
+    scale: float,
+) -> np.ndarray:
+    """Draw independent mean-zero Normal shocks, one per simulated day."""
+
+    scale = float(scale)
+    if not math.isfinite(scale) or scale < 0:
+        raise ValueError("Day-shock scale must be finite and nonnegative")
+    return rng.normal(0.0, scale, size=size)
 
 
 def allocate_bounded_mdcev(
@@ -490,6 +610,9 @@ class RankFit:
     allocated_parameters: int
     gumbel_scale: float
     gumbel_scale_near_boundary: bool
+    day_shock_scale: float
+    day_shock_scale_near_zero: bool
+    day_shock_scale_near_upper_boundary: bool
     gradient_inf: float
     state_dict: dict[str, torch.Tensor]
     converged: bool
@@ -558,8 +681,10 @@ def fit_bounded_mdcev_rank(
                 ):
                     current[name][:, : source.shape[1]] = source
             model.load_state_dict(current)
-        initial_scales = (0.25, 0.5, 1.0)
-        model.set_gumbel_scale(initial_scales[start % len(initial_scales)])
+        initial_gumbel_scales = (0.25, 0.5, 1.0)
+        initial_day_scales = (0.10, 0.35, 0.75)
+        model.set_gumbel_scale(initial_gumbel_scales[start % len(initial_gumbel_scales)])
+        model.set_day_shock_scale(initial_day_scales[start % len(initial_day_scales)])
         optimizer = torch.optim.Adam(model.parameters(), lr=float(adam_learning_rate))
         converged = True
         for _ in range(int(adam_steps)):
@@ -628,10 +753,14 @@ def fit_bounded_mdcev_rank(
     parameters = best_model.bic_parameter_count
     bic = -2.0 * best_log_likelihood + parameters * math.log(max(1, data.n_days))
     fitted_scale = float(best_model.gumbel_scale.detach().cpu())
-    boundary_margin = 0.05 * (GUMBEL_SCALE_UPPER - GUMBEL_SCALE_LOWER)
-    near_boundary = fitted_scale <= GUMBEL_SCALE_LOWER + boundary_margin or fitted_scale >= (
-        GUMBEL_SCALE_UPPER - boundary_margin
+    scale_span = GUMBEL_SCALE_UPPER - GUMBEL_SCALE_LOWER
+    near_boundary = fitted_scale <= GUMBEL_SCALE_LOWER + 0.01 * scale_span or fitted_scale >= (
+        GUMBEL_SCALE_UPPER - 0.05 * scale_span
     )
+    fitted_day_scale = float(best_model.day_shock_scale.detach().cpu())
+    day_boundary_margin = 0.05 * (DAY_SHOCK_SCALE_UPPER - DAY_SHOCK_SCALE_LOWER)
+    day_near_zero = fitted_day_scale <= DAY_SHOCK_SCALE_LOWER + day_boundary_margin
+    day_near_upper_boundary = fitted_day_scale >= DAY_SHOCK_SCALE_UPPER - day_boundary_margin
     return RankFit(
         rank=int(rank),
         log_likelihood=best_log_likelihood,
@@ -640,6 +769,9 @@ def fit_bounded_mdcev_rank(
         allocated_parameters=best_model.allocated_parameter_count,
         gumbel_scale=fitted_scale,
         gumbel_scale_near_boundary=near_boundary,
+        day_shock_scale=fitted_day_scale,
+        day_shock_scale_near_zero=day_near_zero,
+        day_shock_scale_near_upper_boundary=day_near_upper_boundary,
         gradient_inf=best_gradient_inf,
         state_dict=_clone_state(best_model),
         converged=any_converged,
@@ -681,11 +813,15 @@ __all__ = [
     "GUMBEL_LOCATION",
     "GUMBEL_SCALE_LOWER",
     "GUMBEL_SCALE_UPPER",
+    "DAY_SHOCK_SCALE_LOWER",
+    "DAY_SHOCK_SCALE_UPPER",
+    "GAUSS_HERMITE_NODES",
     "PackedMDCEVData",
     "BoundedMDCEV",
     "RankFit",
     "effective_parameter_count",
     "draw_centered_gumbel",
+    "draw_day_shock",
     "allocate_bounded_mdcev",
     "fit_bounded_mdcev_rank",
     "fit_bounded_mdcev_candidates",

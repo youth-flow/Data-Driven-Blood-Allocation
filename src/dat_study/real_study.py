@@ -57,14 +57,19 @@ def _mdcev_provenance(config):
         raise FileNotFoundError("Run bridge --stage fit-mdcev first")
     fitted = MECHMDCEVFit.load(path)
     scale = float(fitted.gumbel_scale)
+    day_scale = float(fitted.day_shock_scale)
     if (
         config["mech"].get("error_scale") != "estimated_mle"
+        or config["mech"].get("day_shock") != "normal_estimated_mle"
         or int(fitted.selected_rank) != 2
         or fitted.gumbel_scale_mode != "estimated_mle"
+        or fitted.day_shock_scale_mode != "normal_estimated_mle"
         or not np.isfinite(scale)
         or scale <= 0
+        or not np.isfinite(day_scale)
+        or day_scale <= 0
     ):
-        raise ValueError("The study requires a positive maximum-likelihood Gumbel scale in the rank-2 MDCEV")
+        raise ValueError("The study requires jointly estimated positive patient and day disturbance scales")
     return {
         "mdcev_artifact": str(path),
         "mdcev_artifact_sha256": sha256(path),
@@ -72,6 +77,10 @@ def _mdcev_provenance(config):
         "error_scale": "estimated_mle",
         "gumbel_scale_mode": fitted.gumbel_scale_mode,
         "gumbel_scale": scale,
+        "day_shock_scale_mode": fitted.day_shock_scale_mode,
+        "day_shock_scale": day_scale,
+        "day_shock_variance": day_scale**2,
+        "gauss_hermite_nodes": int(config["mech"]["gauss_hermite_nodes"]),
         "calibration_fingerprint": fitted.calibration_fingerprint,
     }
 
@@ -233,6 +242,8 @@ def _transfer_settings(config, cell):
             and provenance.get("error_scale") == mdcev["error_scale"]
             and provenance.get("gumbel_scale_mode") == mdcev["gumbel_scale_mode"]
             and np.isclose(float(provenance.get("gumbel_scale", np.nan)), mdcev["gumbel_scale"])
+            and provenance.get("day_shock_scale_mode") == mdcev["day_shock_scale_mode"]
+            and np.isclose(float(provenance.get("day_shock_scale", np.nan)), mdcev["day_shock_scale"])
         ):
             raise ValueError(f"Pretraining checkpoint provenance mismatch: {checkpoint}")
         settings.update(checkpoint=checkpoint, strict=True)
@@ -267,6 +278,9 @@ def run_bridge_pretrain(config, smoke=False):
         == int(config["data"]["operational_day_dim"]) + int(config["data"]["inventory_dim"])
         and np.isclose(float(generation.get("gumbel_scale", np.nan)), mdcev["gumbel_scale"])
         and generation.get("gumbel_scale_mode") == mdcev["gumbel_scale_mode"]
+        and generation.get("day_shock_scale_mode") == mdcev["day_shock_scale_mode"]
+        and np.isclose(float(generation.get("day_shock_scale", np.nan)), mdcev["day_shock_scale"])
+        and int(generation.get("gauss_hermite_nodes", -1)) == mdcev["gauss_hermite_nodes"]
         and generation.get("calibration_fingerprint") == mdcev["calibration_fingerprint"]
     ):
         raise ValueError("MECH-DGP generation provenance differs from the frozen pretraining contract")

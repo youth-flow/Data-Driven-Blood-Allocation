@@ -2,15 +2,18 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.integrate import quad
 import torch
 
 import axid_synthetic.generator_mech as generator_mech
 from axid_synthetic.generator_mech import MECHDGP, MECHMDCEVFit
 from axid_synthetic.mdcev_ech import (
+    GAUSS_HERMITE_NODES,
     BoundedMDCEV,
     PackedMDCEVData,
     allocate_bounded_mdcev,
     draw_centered_gumbel,
+    draw_day_shock,
     effective_parameter_count,
 )
 from axid_synthetic.mech_calibration import (
@@ -30,7 +33,7 @@ from dat_study.tabular import PsiFeatures
 
 
 def test_bic_parameter_counts_are_identified_not_factor_coordinates():
-    assert [effective_parameter_count(rank) for rank in (0, 1, 2)] == [59, 97, 133]
+    assert [effective_parameter_count(rank) for rank in (0, 1, 2)] == [60, 98, 134]
 
 
 def test_calendar_is_derived_from_a_generic_day_without_absolute_year():
@@ -62,7 +65,7 @@ def test_bounded_likelihood_handles_zero_interior_and_cap_with_finite_gradient()
     y = np.array([0.0, 2.0, 20.0])
     data = PackedMDCEVData.from_arrays(patient, day, y, [50.0], [0, 3])
     model = BoundedMDCEV(rank=2)
-    likelihood = model.log_likelihood(data)
+    likelihood = model.conditional_log_likelihood(data, day_shock=0.0)
     assert torch.isfinite(likelihood)
     shadow = 280.0 / (50.0 - y.sum())
     z = np.log(shadow) + np.log1p(y) + np.euler_gamma
@@ -87,7 +90,7 @@ def test_bounded_likelihood_uses_estimated_nonunit_gumbel_scale():
     model = BoundedMDCEV(rank=2)
     scale = 1.5
     model.set_gumbel_scale(scale)
-    likelihood = model.log_likelihood(data)
+    likelihood = model.conditional_log_likelihood(data, day_shock=0.0)
     shadow = 280.0 / (50.0 - y.sum())
     z = (np.log(shadow) + np.log1p(y)) / scale + np.euler_gamma
     expected = (
@@ -104,6 +107,89 @@ def test_bounded_likelihood_uses_estimated_nonunit_gumbel_scale():
     assert torch.isfinite(model.gumbel_scale_logit.grad)
 
 
+def test_shared_day_shock_marginal_likelihood_matches_independent_integration():
+    patient = np.zeros((3, 17))
+    day = np.zeros((1, 22))
+    y = np.array([0.0, 2.0, 20.0])
+    data = PackedMDCEVData.from_arrays(patient, day, y, [50.0], [0, 3])
+    model = BoundedMDCEV(rank=0)
+    gumbel_scale, day_scale = 1.25, 0.42
+    model.set_gumbel_scale(gumbel_scale)
+    model.set_day_shock_scale(day_scale)
+
+    marginal = model.log_likelihood(data)
+    shadow = 280.0 / (50.0 - y.sum())
+    base = np.log(shadow) + np.log1p(y)
+    log_jacobian = -np.log(3.0) + np.log1p(3.0 / (50.0 - y.sum()))
+
+    def integrand(eta):
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            z = (base - eta) / gumbel_scale + np.euler_gamma
+            conditional = (
+                log_jacobian
+                - np.exp(-z[0])
+                - np.exp(-z[1])
+                - z[1]
+                - np.log(gumbel_scale)
+                + np.log1p(-np.exp(-np.exp(-z[2])))
+            )
+            density = np.exp(-0.5 * (eta / day_scale) ** 2) / (np.sqrt(2.0 * np.pi) * day_scale)
+            return np.exp(conditional) * density
+
+    expected, error = quad(integrand, -np.inf, np.inf, epsabs=1e-11, epsrel=1e-11, limit=200)
+    assert error < 1e-9 and expected > 0
+    np.testing.assert_allclose(float(marginal.detach()), np.log(expected), rtol=2e-8, atol=2e-8)
+    (-marginal).backward()
+    assert torch.isfinite(model.gumbel_scale_logit.grad)
+    assert torch.isfinite(model.day_shock_scale_logit.grad)
+
+
+def test_near_zero_day_shock_recovers_conditional_likelihood():
+    data = PackedMDCEVData.from_arrays(np.zeros((3, 17)), np.zeros((1, 22)), [0.0, 2.0, 20.0], [50.0], [0, 3])
+    model = BoundedMDCEV(rank=0)
+    model.set_day_shock_scale(1.01e-4)
+    conditional = model.conditional_log_likelihood(data, day_shock=0.0)
+    marginal = model.log_likelihood(data)
+    np.testing.assert_allclose(float(marginal.detach()), float(conditional.detach()), rtol=0, atol=2e-8)
+
+
+def test_formal_quadrature_is_accurate_at_realistic_daily_cardinality():
+    n_patients = 100
+    y = np.zeros(n_patients)
+    y[:20] = np.tile([1.0, 2.0, 3.0, 4.0], 5)
+    data = PackedMDCEVData.from_arrays(
+        np.zeros((n_patients, 17)),
+        np.zeros((1, 22)),
+        y,
+        [500.0],
+        [0, n_patients],
+    )
+    model = BoundedMDCEV(rank=0)
+    model.set_gumbel_scale(0.38)
+    model.set_day_shock_scale(0.50)
+    marginal = float(model.log_likelihood(data, quadrature_nodes=GAUSS_HERMITE_NODES).detach())
+
+    normalizer = np.log(np.sqrt(2.0 * np.pi) * 0.50)
+
+    def log_integrand(eta):
+        conditional = float(model.conditional_log_likelihood(data, day_shock=eta).detach())
+        return conditional - 0.5 * (eta / 0.50) ** 2 - normalizer
+
+    grid = np.linspace(-3.0, 3.0, 1201)
+    shift = max(log_integrand(value) for value in grid)
+    integral, error = quad(
+        lambda eta: np.exp(log_integrand(eta) - shift),
+        -np.inf,
+        np.inf,
+        epsabs=1e-10,
+        epsrel=1e-10,
+        limit=300,
+    )
+    expected = np.log(integral) + shift
+    assert error < 1e-8
+    np.testing.assert_allclose(marginal, expected, rtol=0, atol=0.02)
+
+
 def test_centered_gumbel_draw_respects_scale_and_mean():
     scale = 0.37
     values = draw_centered_gumbel(np.random.default_rng(31), 200_000, scale=scale)
@@ -111,6 +197,15 @@ def test_centered_gumbel_draw_respects_scale_and_mean():
     np.testing.assert_allclose(values.std(), np.pi * scale / np.sqrt(6), rtol=0.015)
     with pytest.raises(ValueError, match="scale"):
         draw_centered_gumbel(np.random.default_rng(1), 1, scale=0.0)
+
+
+def test_day_shock_draw_respects_normal_scale_and_mean():
+    scale = 0.41
+    values = draw_day_shock(np.random.default_rng(37), 200_000, scale=scale)
+    assert abs(values.mean()) < 0.004
+    np.testing.assert_allclose(values.std(), scale, rtol=0.01)
+    with pytest.raises(ValueError, match="scale"):
+        draw_day_shock(np.random.default_rng(1), 1, scale=-0.1)
 
 
 def test_cap_survival_and_gamma_algebra_remain_stable_at_extreme_predictors():
@@ -254,6 +349,7 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
     restored = MECHCalibration.load(calibration_path)
     model = BoundedMDCEV(rank=0)
     model.set_gumbel_scale(0.37)
+    model.set_day_shock_scale(0.42)
     fit = MECHMDCEVFit(
         0,
         {k: v.detach().numpy() for k, v in model.state_dict().items()},
@@ -261,21 +357,32 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
         restored.fingerprint(),
         gumbel_scale=0.37,
         gumbel_scale_mode="estimated_mle",
+        day_shock_scale=0.42,
+        day_shock_scale_mode="normal_estimated_mle",
     )
     fit_path = tmp_path / "mdcev_fit.npz"
     fit.save(fit_path)
     fit = MECHMDCEVFit.load(fit_path)
     np.testing.assert_allclose(fit.gumbel_scale, 0.37, rtol=1e-12)
     assert fit.gumbel_scale_mode == "estimated_mle"
+    np.testing.assert_allclose(fit.day_shock_scale, 0.42, rtol=1e-12)
+    assert fit.day_shock_scale_mode == "normal_estimated_mle"
     np.testing.assert_allclose(float(fit.build_model().gumbel_scale.detach()), 0.37, rtol=1e-12)
+    np.testing.assert_allclose(float(fit.build_model().day_shock_scale.detach()), 0.42, rtol=1e-12)
 
     captured_scales = []
+    captured_day_scales = []
 
     def capture_gumbel_scale(rng, size, scale=1.0):
         captured_scales.append(float(scale))
         return draw_centered_gumbel(rng, size, scale=scale)
 
+    def capture_day_scale(rng, size, scale):
+        captured_day_scales.append(float(scale))
+        return draw_day_shock(rng, size, scale=scale)
+
     monkeypatch.setattr(generator_mech, "draw_centered_gumbel", capture_gumbel_scale)
+    monkeypatch.setattr(generator_mech, "draw_day_shock", capture_day_scale)
     dgp = MECHDGP(restored, fit)
     mismatched = _toy_calibration()
     mismatched.metadata["train_end"] = "2019-12-27"
@@ -319,19 +426,84 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
     assert manifest["name"] == "MDCEV-Based Empirically Calibrated Hierarchical DGP"
     np.testing.assert_allclose(manifest["gumbel_scale"], 0.37, rtol=1e-12)
     assert manifest["gumbel_scale_mode"] == "estimated_mle"
+    np.testing.assert_allclose(manifest["day_shock_scale"], 0.42, rtol=1e-12)
+    np.testing.assert_allclose(manifest["day_shock_variance"], 0.42**2, rtol=1e-12)
+    assert manifest["day_shock_scale_mode"] == "normal_estimated_mle"
+    assert manifest["gauss_hermite_nodes"] == GAUSS_HERMITE_NODES == 101
     assert captured_scales and set(np.round(captured_scales, 12)) == {0.37}
+    assert captured_day_scales and set(np.round(captured_day_scales, 12)) == {0.42}
     schema = json.loads((output / "data_feature_schema.json").read_text(encoding="utf-8"))
     assert schema["demand_grid_step"] is None
+
+
+def test_one_shared_day_shock_is_repeated_within_each_conditional_path(monkeypatch):
+    calibration = _toy_calibration()
+    model = BoundedMDCEV(rank=0)
+    model.set_gumbel_scale(0.37)
+    model.set_day_shock_scale(0.40)
+    fit = MECHMDCEVFit(
+        0,
+        {k: v.detach().numpy() for k, v in model.state_dict().items()},
+        [],
+        calibration.fingerprint(),
+        gumbel_scale=0.37,
+        gumbel_scale_mode="estimated_mle",
+        day_shock_scale=0.40,
+        day_shock_scale_mode="normal_estimated_mle",
+    )
+    dgp = MECHDGP(calibration, fit)
+    requested_day_shocks = []
+
+    def deterministic_day_shocks(rng, size, scale):
+        requested_day_shocks.append((int(size), float(scale)))
+        return np.arange(int(size), dtype=float)
+
+    monkeypatch.setattr(generator_mech, "draw_day_shock", deterministic_day_shocks)
+    monkeypatch.setattr(
+        generator_mech,
+        "draw_centered_gumbel",
+        lambda rng, size, scale=1.0: np.zeros(size, dtype=float),
+    )
+    dgp.sample(3, seed=11, chunk_days=3)
+    assert requested_day_shocks == [(3, 0.40)]
+
+    original_allocate = generator_mech._allocate_bounded_batch
+    captured = []
+
+    def capture_allocation(gamma, phi, counts, inventory, **kwargs):
+        captured.append((np.asarray(phi).copy(), np.asarray(counts).copy()))
+        return original_allocate(gamma, phi, counts, inventory, **kwargs)
+
+    requested_day_shocks.clear()
+    monkeypatch.setattr(generator_mech, "_allocate_bounded_batch", capture_allocation)
+    existing = np.zeros((3, len(PATIENT_FEATURES)), dtype=float)
+    dgp.simulate_conditional_demand(existing, np.zeros(22), 300.0, draws=4, seed=19, chunk_paths=4)
+    assert requested_day_shocks == [(4, 0.40)]
+    assert len(captured) == 1
+    phi, counts = captured[0]
+    offsets = np.r_[0, np.cumsum(counts)]
+    existing_log_phi = []
+    for path in range(4):
+        values = np.log(phi[offsets[path] : offsets[path] + len(existing)])
+        np.testing.assert_allclose(values, values[0], atol=1e-12)
+        existing_log_phi.append(values[0])
+    np.testing.assert_allclose(np.diff(existing_log_phi), np.ones(3), atol=1e-12)
 
 
 def test_fixed_unit_legacy_mdcev_fit_without_scale_coordinate_still_loads(tmp_path):
     calibration = _toy_calibration()
     model = BoundedMDCEV(rank=0)
-    state = {k: v.detach().numpy() for k, v in model.state_dict().items() if k != "gumbel_scale_logit"}
+    state = {
+        k: v.detach().numpy()
+        for k, v in model.state_dict().items()
+        if k not in {"gumbel_scale_logit", "day_shock_scale_logit"}
+    }
     legacy = MECHMDCEVFit(0, state, [], calibration.fingerprint())
     path = tmp_path / "legacy_fit.npz"
     legacy.save(path)
     restored = MECHMDCEVFit.load(path)
     assert restored.gumbel_scale == 1.0
     assert restored.gumbel_scale_mode == "fixed_unit"
+    assert restored.day_shock_scale == 0.0
+    assert restored.day_shock_scale_mode == "fixed_zero"
     np.testing.assert_allclose(float(restored.build_model().gumbel_scale.detach()), 1.0, rtol=1e-12)

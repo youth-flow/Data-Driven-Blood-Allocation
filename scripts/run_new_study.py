@@ -82,6 +82,8 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
             stage=args.stage,
             mdcev_rank=int(config["mech"]["rank"]),
             mdcev_error_scale=config["mech"]["error_scale"],
+            mdcev_day_shock=config["mech"]["day_shock"],
+            gauss_hermite_nodes=int(config["mech"]["gauss_hermite_nodes"]),
             calibration=config["mech"]["calibration_artifact"],
             mdcev=config["mech"]["mdcev_artifact"],
             synthetic_root=config["mech"]["synthetic_root"],
@@ -196,11 +198,16 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
         config["mech"]["error_scale"] != "estimated_mle"
         or fitted.gumbel_scale_mode != "estimated_mle"
         or not float(fitted.gumbel_scale) > 0
+        or config["mech"]["day_shock"] != "normal_estimated_mle"
+        or fitted.day_shock_scale_mode != "normal_estimated_mle"
+        or not float(fitted.day_shock_scale) > 0
     ):
-        raise RuntimeError("The MDCEV fit did not estimate a positive Gumbel scale")
+        raise RuntimeError("The MDCEV fit did not jointly estimate positive patient and day disturbance scales")
     selected_diagnostic = next(row for row in fitted.diagnostics if int(row["rank"]) == fitted.selected_rank)
     if selected_diagnostic.get("gumbel_scale_near_boundary", False):
         raise RuntimeError("The MDCEV Gumbel scale is near its estimation boundary; widen the bounds and refit")
+    if selected_diagnostic.get("day_shock_scale_near_upper_boundary", False):
+        raise RuntimeError("The MDCEV day-shock scale is near its estimation boundary; widen the bounds and refit")
     fitted.save(output)
     return {
         "stage": "fit-mdcev",
@@ -210,6 +217,10 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
         "error_scale": "estimated_mle",
         "gumbel_scale_mode": fitted.gumbel_scale_mode,
         "gumbel_scale": float(fitted.gumbel_scale),
+        "day_shock_scale_mode": fitted.day_shock_scale_mode,
+        "day_shock_scale": float(fitted.day_shock_scale),
+        "day_shock_variance": float(fitted.day_shock_scale) ** 2,
+        "gauss_hermite_nodes": int(config["mech"]["gauss_hermite_nodes"]),
         "calibration_fingerprint": fitted.calibration_fingerprint,
         "fits": fitted.diagnostics,
     }

@@ -39,8 +39,10 @@ mech:
   role: synthetic_pretraining_only
   rank: 2
   error_scale: estimated_mle
+  day_shock: normal_estimated_mle
+  gauss_hermite_nodes: 101
   calibration_artifact: outputs/new/artifacts/mech_calibration.json
-  mdcev_artifact: outputs/new/artifacts/mech_mdcev_rank2_sigma_mle.npz
+  mdcev_artifact: outputs/new/artifacts/mech_mdcev_rank2_sigma_tau_gh101_mle.npz
   synthetic_root: outputs/new/artifacts/mech_pretraining
   synthetic_pretrain_days: 262144
   synthetic_diagnostic_days: 4096
@@ -50,7 +52,7 @@ mech:
   fit:
     starts: 3
     adam_steps: 400
-    lbfgs_steps: 80
+    lbfgs_steps: 200
     learning_rate: 0.02
     gradient_tolerance: 0.001
 
