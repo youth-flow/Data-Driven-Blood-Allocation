@@ -21,6 +21,7 @@ from dat_study.new_study_config import (  # noqa: E402
     REAL_GROUPS,
     load_new_study_config,
 )
+from dat_study.io import sha256  # noqa: E402
 
 
 def _json(value: Any) -> None:
@@ -37,7 +38,7 @@ def _runtime_config(config: Mapping[str, Any], args: argparse.Namespace) -> dict
     selected["output"].update(root=str(root), artifact_dir=str(artifacts))
     selected["mech"].update(
         calibration_artifact=str(artifacts / "mech_calibration.json"),
-        mdcev_artifact=str(artifacts / "mech_mdcev_rank2.npz"),
+        mdcev_artifact=str(artifacts / Path(selected["mech"]["mdcev_artifact"]).name),
         synthetic_root=str(artifacts / "mech_pretraining"),
     )
     selected["dat"]["pretrained_checkpoints"] = {
@@ -80,6 +81,7 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
             scope="synthetic_pretraining_bridge",
             stage=args.stage,
             mdcev_rank=int(config["mech"]["rank"]),
+            mdcev_error_scale=config["mech"]["error_scale"],
             calibration=config["mech"]["calibration_artifact"],
             mdcev=config["mech"]["mdcev_artifact"],
             synthetic_root=config["mech"]["synthetic_root"],
@@ -190,8 +192,27 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
     )
     if int(fitted.selected_rank) != 2:
         raise RuntimeError("The MDCEV fit did not preserve frozen rank=2")
+    if (
+        config["mech"]["error_scale"] != "estimated_mle"
+        or fitted.gumbel_scale_mode != "estimated_mle"
+        or not float(fitted.gumbel_scale) > 0
+    ):
+        raise RuntimeError("The MDCEV fit did not estimate a positive Gumbel scale")
+    selected_diagnostic = next(row for row in fitted.diagnostics if int(row["rank"]) == fitted.selected_rank)
+    if selected_diagnostic.get("gumbel_scale_near_boundary", False):
+        raise RuntimeError("The MDCEV Gumbel scale is near its estimation boundary; widen the bounds and refit")
     fitted.save(output)
-    return {"stage": "fit-mdcev", "output": str(output), "selected_rank": 2, "fits": fitted.diagnostics}
+    return {
+        "stage": "fit-mdcev",
+        "output": str(output),
+        "artifact_sha256": sha256(output),
+        "selected_rank": 2,
+        "error_scale": "estimated_mle",
+        "gumbel_scale_mode": fitted.gumbel_scale_mode,
+        "gumbel_scale": float(fitted.gumbel_scale),
+        "calibration_fingerprint": fitted.calibration_fingerprint,
+        "fits": fitted.diagnostics,
+    }
 
 
 def _bridge_generate(config: Mapping[str, Any], smoke: bool) -> Any:

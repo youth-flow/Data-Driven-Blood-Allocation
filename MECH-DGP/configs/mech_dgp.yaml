@@ -41,12 +41,14 @@ patient_features:
 mdcev:
   target_G: 280.0
   patient_bound: 20.0
-  gumbel_location: minus_euler_constant
-  gumbel_scale: 1.0
+  gumbel_location: minus_euler_constant_times_scale
+  gumbel_scale: estimated_mle
+  gumbel_scale_bounds: [0.05, 2.0]
+  gumbel_scale_starts: [0.25, 0.5, 1.0]
   extra_day_shock: false
   inventory_enters_phi: false
   interaction_rank: 2
-  effective_parameter_count: 132
+  effective_parameter_count: 133
   estimator: closed_form_bounded_mdcev_maximum_likelihood
 
 generation:

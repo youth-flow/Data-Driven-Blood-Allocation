@@ -6,7 +6,7 @@ Calibrated Hierarchical DGP:
 * 17 standardized patient covariates in ``log(gamma)``;
 * 17 patient and 22 operational-day covariates in ``log(phi)``;
 * a rank-2 patient-by-day interaction in the current study protocol;
-* a centred, unit-scale Gumbel disturbance; and
+* a centred Gumbel disturbance with an estimated positive scale; and
 * the common inventory target ``G=280`` and patient allocation bound ``20 U``.
 
 The outside good has no random disturbance.  Consequently, observed daily
@@ -31,6 +31,8 @@ OPERATIONAL_DAY_DIM = 22
 COMMON_TARGET = 280.0
 PATIENT_CAP = 20.0
 GUMBEL_LOCATION = -float(np.euler_gamma)
+GUMBEL_SCALE_LOWER = 0.05
+GUMBEL_SCALE_UPPER = 2.0
 
 
 def effective_parameter_count(
@@ -42,7 +44,8 @@ def effective_parameter_count(
 
     A rank-``r`` ``p x q`` matrix has ``r(p+q-r)`` degrees of freedom even
     though its factorized representation allocates ``r(p+q)`` coordinates.
-    Thus the default rank-0/1/2 models have 58/96/132 effective parameters.
+    The final degree of freedom is the estimated Gumbel scale.  Thus the
+    default rank-0/1/2 models have 59/97/133 effective parameters.
     """
 
     rank, patient_dim, day_dim = int(rank), int(patient_dim), int(day_dim)
@@ -51,7 +54,8 @@ def effective_parameter_count(
     gamma = 1 + patient_dim
     phi_main = 1 + patient_dim + day_dim
     interaction = rank * (patient_dim + day_dim - rank)
-    return gamma + phi_main + interaction
+    gumbel_scale = 1
+    return gamma + phi_main + interaction + gumbel_scale
 
 
 @dataclass(frozen=True)
@@ -191,6 +195,9 @@ class BoundedMDCEV(nn.Module):
         self.phi_intercept = nn.Parameter(torch.zeros((), dtype=dtype))
         self.phi_patient = nn.Parameter(torch.zeros(self.patient_dim, dtype=dtype))
         self.phi_day = nn.Parameter(torch.zeros(self.day_dim, dtype=dtype))
+        unit_probability = (1.0 - GUMBEL_SCALE_LOWER) / (GUMBEL_SCALE_UPPER - GUMBEL_SCALE_LOWER)
+        unit_logit = math.log(unit_probability / (1.0 - unit_probability))
+        self.gumbel_scale_logit = nn.Parameter(torch.tensor(unit_logit, dtype=dtype))
         if self.rank:
             self.interaction_patient = nn.Parameter(torch.zeros(self.patient_dim, self.rank, dtype=dtype))
             self.interaction_day = nn.Parameter(torch.zeros(self.day_dim, self.rank, dtype=dtype))
@@ -203,11 +210,28 @@ class BoundedMDCEV(nn.Module):
         return effective_parameter_count(self.rank, self.patient_dim, self.day_dim)
 
     @property
+    def gumbel_scale(self) -> torch.Tensor:
+        """Estimated scale, smoothly constrained to the prespecified range."""
+
+        span = GUMBEL_SCALE_UPPER - GUMBEL_SCALE_LOWER
+        return GUMBEL_SCALE_LOWER + span * torch.sigmoid(self.gumbel_scale_logit)
+
+    @torch.no_grad()
+    def set_gumbel_scale(self, value: float) -> None:
+        """Set a valid deterministic optimizer starting value."""
+
+        value = float(value)
+        if not GUMBEL_SCALE_LOWER < value < GUMBEL_SCALE_UPPER:
+            raise ValueError("Initial Gumbel scale must lie inside its bounds")
+        probability = (value - GUMBEL_SCALE_LOWER) / (GUMBEL_SCALE_UPPER - GUMBEL_SCALE_LOWER)
+        self.gumbel_scale_logit.fill_(math.log(probability / (1.0 - probability)))
+
+    @property
     def allocated_parameter_count(self) -> int:
         return sum(parameter.numel() for parameter in self.parameters())
 
     def reset_parameters(self, seed: int = 0, scale: float = 0.02) -> None:
-        """Deterministic small initialization; Gumbel scale remains fixed."""
+        """Deterministic small initialization with unit initial Gumbel scale."""
 
         generator = torch.Generator(device=self.gamma_patient.device)
         generator.manual_seed(int(seed))
@@ -217,6 +241,7 @@ class BoundedMDCEV(nn.Module):
             # gamma=1 and phi=1 are a stable common starting scale.
             self.gamma_intercept.zero_()
             self.phi_intercept.zero_()
+            self.set_gumbel_scale(1.0)
 
     def interaction_matrix(self) -> torch.Tensor:
         if not self.rank:
@@ -350,7 +375,9 @@ class BoundedMDCEV(nn.Module):
             log_y = torch.where(data.y > 0, torch.log(data.y), -torch.inf)
             log_gamma_plus_y = torch.logaddexp(log_gamma, log_y)
             e = torch.log(shadow_price[day_index]) + log_gamma_plus_y - log_gamma - v
-            z = e + float(np.euler_gamma)
+            scale = self.gumbel_scale
+            log_scale = torch.log(scale)
+            z = e / scale + float(np.euler_gamma)
             at_cap = data.y >= cap - tolerance
             zero = data.y <= tolerance
             interior = ~(zero | at_cap)
@@ -359,7 +386,8 @@ class BoundedMDCEV(nn.Module):
             not_cap = ~at_cap
             if bool(not_cap.any()):
                 ordinary_z = z[not_cap]
-                row_contribution[not_cap] = -torch.exp(-ordinary_z) - interior[not_cap].to(z.dtype) * ordinary_z
+                is_interior = interior[not_cap].to(z.dtype)
+                row_contribution[not_cap] = -torch.exp(-ordinary_z) - is_interior * ordinary_z - is_interior * log_scale
             if bool(at_cap.any()):
                 row_contribution[at_cap] = _log_gumbel_survival(z[at_cap])
             daily_rows = _segment_sum(row_contribution, day_index, data.n_days)
@@ -384,10 +412,14 @@ class BoundedMDCEV(nn.Module):
 def draw_centered_gumbel(
     rng: np.random.Generator,
     size: int | tuple[int, ...],
+    scale: float = 1.0,
 ) -> np.ndarray:
-    """Draw the fixed mean-zero, unit-scale MDCEV disturbance."""
+    """Draw a mean-zero Gumbel disturbance at the requested scale."""
 
-    return rng.gumbel(GUMBEL_LOCATION, 1.0, size=size)
+    scale = float(scale)
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("Gumbel scale must be finite and positive")
+    return rng.gumbel(GUMBEL_LOCATION * scale, scale, size=size)
 
 
 def allocate_bounded_mdcev(
@@ -456,6 +488,8 @@ class RankFit:
     bic: float
     effective_parameters: int
     allocated_parameters: int
+    gumbel_scale: float
+    gumbel_scale_near_boundary: bool
     gradient_inf: float
     state_dict: dict[str, torch.Tensor]
     converged: bool
@@ -524,6 +558,8 @@ def fit_bounded_mdcev_rank(
                 ):
                     current[name][:, : source.shape[1]] = source
             model.load_state_dict(current)
+        initial_scales = (0.25, 0.5, 1.0)
+        model.set_gumbel_scale(initial_scales[start % len(initial_scales)])
         optimizer = torch.optim.Adam(model.parameters(), lr=float(adam_learning_rate))
         converged = True
         for _ in range(int(adam_steps)):
@@ -591,12 +627,19 @@ def fit_bounded_mdcev_rank(
         raise RuntimeError(f"All bounded-MDCEV rank-{rank} fits failed")
     parameters = best_model.bic_parameter_count
     bic = -2.0 * best_log_likelihood + parameters * math.log(max(1, data.n_days))
+    fitted_scale = float(best_model.gumbel_scale.detach().cpu())
+    boundary_margin = 0.05 * (GUMBEL_SCALE_UPPER - GUMBEL_SCALE_LOWER)
+    near_boundary = fitted_scale <= GUMBEL_SCALE_LOWER + boundary_margin or fitted_scale >= (
+        GUMBEL_SCALE_UPPER - boundary_margin
+    )
     return RankFit(
         rank=int(rank),
         log_likelihood=best_log_likelihood,
         bic=float(bic),
         effective_parameters=parameters,
         allocated_parameters=best_model.allocated_parameter_count,
+        gumbel_scale=fitted_scale,
+        gumbel_scale_near_boundary=near_boundary,
         gradient_inf=best_gradient_inf,
         state_dict=_clone_state(best_model),
         converged=any_converged,
@@ -636,6 +679,8 @@ __all__ = [
     "COMMON_TARGET",
     "PATIENT_CAP",
     "GUMBEL_LOCATION",
+    "GUMBEL_SCALE_LOWER",
+    "GUMBEL_SCALE_UPPER",
     "PackedMDCEVData",
     "BoundedMDCEV",
     "RankFit",

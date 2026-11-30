@@ -38,8 +38,9 @@ theory:
 mech:
   role: synthetic_pretraining_only
   rank: 2
+  error_scale: estimated_mle
   calibration_artifact: outputs/new/artifacts/mech_calibration.json
-  mdcev_artifact: outputs/new/artifacts/mech_mdcev_rank2.npz
+  mdcev_artifact: outputs/new/artifacts/mech_mdcev_rank2_sigma_mle.npz
   synthetic_root: outputs/new/artifacts/mech_pretraining
   synthetic_pretrain_days: 262144
   synthetic_diagnostic_days: 4096

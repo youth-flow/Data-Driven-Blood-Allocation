@@ -221,6 +221,7 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         {
             "role",
             "rank",
+            "error_scale",
             "calibration_artifact",
             "mdcev_artifact",
             "synthetic_root",
@@ -237,6 +238,10 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         raise NewStudyConfigError("MECH-DGP may only be used as the synthetic-pretraining bridge")
     if mech["rank"] != 2:
         raise NewStudyConfigError("MDCEV rank is frozen at 2")
+    if mech["error_scale"] != "estimated_mle":
+        raise NewStudyConfigError("MDCEV Gumbel error scale must be estimated by maximum likelihood")
+    if Path(str(mech["mdcev_artifact"])).name != "mech_mdcev_rank2_sigma_mle.npz":
+        raise NewStudyConfigError("MDCEV must use the estimated-scale artifact path")
     if (int(mech["synthetic_pretrain_days"]), int(mech["synthetic_diagnostic_days"])) != (262144, 4096):
         raise NewStudyConfigError("MECH pretraining uses 262144 training days and 4096 diagnostic days")
     if int(mech["conditional_draws"]) != 2048 or int(mech["conditional_chunk_paths"]) != 256:

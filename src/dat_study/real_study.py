@@ -48,6 +48,34 @@ def _single_tau_target(config):
     return tau, target
 
 
+def _mdcev_provenance(config):
+    """Bind every downstream artifact to the fitted, estimated-scale MDCEV."""
+    from axid_synthetic.generator_mech import MECHMDCEVFit
+
+    path = _path(config["mech"]["mdcev_artifact"])
+    if not path.is_file():
+        raise FileNotFoundError("Run bridge --stage fit-mdcev first")
+    fitted = MECHMDCEVFit.load(path)
+    scale = float(fitted.gumbel_scale)
+    if (
+        config["mech"].get("error_scale") != "estimated_mle"
+        or int(fitted.selected_rank) != 2
+        or fitted.gumbel_scale_mode != "estimated_mle"
+        or not np.isfinite(scale)
+        or scale <= 0
+    ):
+        raise ValueError("The study requires a positive maximum-likelihood Gumbel scale in the rank-2 MDCEV")
+    return {
+        "mdcev_artifact": str(path),
+        "mdcev_artifact_sha256": sha256(path),
+        "mdcev_rank": 2,
+        "error_scale": "estimated_mle",
+        "gumbel_scale_mode": fitted.gumbel_scale_mode,
+        "gumbel_scale": scale,
+        "calibration_fingerprint": fitted.calibration_fingerprint,
+    }
+
+
 def _validate_real_fold(config, data):
     expected, split = config["data"], data.split
     checks = {
@@ -192,6 +220,7 @@ def _transfer_settings(config, cell):
         if not sidecar.is_file():
             raise ValueError(f"Pretraining checkpoint has no provenance sidecar: {checkpoint}")
         provenance = json.loads(sidecar.read_text(encoding="utf-8"))
+        mdcev = _mdcev_provenance(config)
         expected_steps = 2 if _is_smoke_runtime(config) else int(config["dat"]["pretraining"]["steps"])
         if not (
             provenance.get("complete")
@@ -200,6 +229,10 @@ def _transfer_settings(config, cell):
             and bool(provenance.get("smoke")) == _is_smoke_runtime(config)
             and int(provenance.get("optimizer_steps", -1)) == expected_steps
             and provenance.get("checkpoint_sha256") == sha256(checkpoint)
+            and provenance.get("mdcev_artifact_sha256") == mdcev["mdcev_artifact_sha256"]
+            and provenance.get("error_scale") == mdcev["error_scale"]
+            and provenance.get("gumbel_scale_mode") == mdcev["gumbel_scale_mode"]
+            and np.isclose(float(provenance.get("gumbel_scale", np.nan)), mdcev["gumbel_scale"])
         ):
             raise ValueError(f"Pretraining checkpoint provenance mismatch: {checkpoint}")
         settings.update(checkpoint=checkpoint, strict=True)
@@ -223,6 +256,7 @@ def run_bridge_pretrain(config, smoke=False):
     if len(synthetic.daily_split("train")) != expected_train or len(synthetic.daily_split("eval")) != expected_eval:
         raise ValueError("MECH-DGP pretraining fold has unexpected train/diagnostic day counts")
     generation = json.loads((synthetic.directory / "generation.json").read_text(encoding="utf-8"))
+    mdcev = _mdcev_provenance(config)
     if not (
         int(generation.get("n_train", -1)) == expected_train
         and int(generation.get("n_test", -1)) == expected_eval
@@ -231,6 +265,9 @@ def run_bridge_pretrain(config, smoke=False):
         and int(generation.get("patient_dimension", -1)) == int(config["data"]["patient_dim"])
         and int(generation.get("day_dimension", -1))
         == int(config["data"]["operational_day_dim"]) + int(config["data"]["inventory_dim"])
+        and np.isclose(float(generation.get("gumbel_scale", np.nan)), mdcev["gumbel_scale"])
+        and generation.get("gumbel_scale_mode") == mdcev["gumbel_scale_mode"]
+        and generation.get("calibration_fingerprint") == mdcev["calibration_fingerprint"]
     ):
         raise ValueError("MECH-DGP generation provenance differs from the frozen pretraining contract")
     from datransformer.trainer import fit_predict as fit_dat
@@ -268,6 +305,7 @@ def run_bridge_pretrain(config, smoke=False):
                 "smoke": bool(smoke),
                 "config_hash": config.get("_meta", {}).get("config_hash"),
                 "data_identity": synthetic.identity,
+                **mdcev,
                 **fits[variant],
             },
         )
@@ -276,6 +314,7 @@ def run_bridge_pretrain(config, smoke=False):
         "role": "matched MECH-DGP synthetic pretraining",
         "config_hash": config.get("_meta", {}).get("config_hash"),
         "data_identity": synthetic.identity,
+        **mdcev,
         "fits": fits,
         "smoke": bool(smoke),
     }
@@ -298,16 +337,28 @@ def _fit_cell(cell, config, data, seed, smoke):
         from .mdcev_pto import predict_mdcev_pto
 
         mech = config["mech"]
+        provenance = _mdcev_provenance(config)
+        draws = 16 if smoke else int(mech.get("conditional_draws", 2048))
+        chunk_paths = int(mech.get("conditional_chunk_paths", 256))
         prediction = predict_mdcev_pto(
             data,
             _path(mech["calibration_artifact"]),
             _path(mech["mdcev_artifact"]),
             tau=_single_tau_target(config)[0],
-            draws=16 if smoke else int(mech.get("conditional_draws", 2048)),
-            chunk_paths=int(mech.get("conditional_chunk_paths", 256)),
+            draws=draws,
+            chunk_paths=chunk_paths,
             seed=int(mech["seed"]),
         )
-        return prediction[:, 0], {"mode": "fixed_conditional_monte_carlo"}, None
+        return (
+            prediction[:, 0],
+            {
+                "mode": "fixed_conditional_monte_carlo",
+                "draws": draws,
+                "chunk_paths": chunk_paths,
+                **provenance,
+            },
+            None,
+        )
     selected = _dat_config(config, data, seed, cell)
     if smoke:
         selected["training"].update(max_steps=2, epochs=1)

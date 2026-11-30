@@ -69,9 +69,12 @@ class MECHMDCEVFit:
     calibration_fingerprint: str
     target: float = COMMON_TARGET
     cap: float = PATIENT_CAP
+    gumbel_scale: float = 1.0
+    gumbel_scale_mode: str = "fixed_unit"
 
     @classmethod
     def from_rank_fits(cls, selected, fits, calibration_fingerprint: str) -> "MECHMDCEVFit":
+        scales = {fit.rank: float(fit.gumbel_scale) for fit in fits}
         return cls(
             selected.rank,
             {name: tensor.detach().cpu().numpy() for name, tensor in selected.state_dict.items()},
@@ -83,23 +86,44 @@ class MECHMDCEVFit:
                     "effective_parameters": fit.effective_parameters,
                     "allocated_parameters": fit.allocated_parameters,
                     "gradient_inf": fit.gradient_inf,
+                    "gumbel_scale": scales[fit.rank],
+                    "gumbel_scale_near_boundary": bool(fit.gumbel_scale_near_boundary),
                     "converged": fit.converged,
                 }
                 for fit in fits
             ],
             calibration_fingerprint,
+            gumbel_scale=scales[selected.rank],
+            gumbel_scale_mode="estimated_mle",
         )
 
     def build_model(self, dtype: torch.dtype = torch.float64) -> BoundedMDCEV:
         model = BoundedMDCEV(len(PATIENT_FEATURES), len(DAY_OPERATIONAL_FEATURES), self.selected_rank, dtype=dtype)
         state = {name: torch.as_tensor(value, dtype=dtype) for name, value in self.state.items()}
-        model.load_state_dict(state)
+        current = model.state_dict()
+        unexpected = set(state) - set(current)
+        missing = set(current) - set(state)
+        # Artifacts produced before error-scale estimation have no
+        # gumbel_scale_logit coordinate; the old protocol fixed sigma=1.
+        if unexpected or missing - {"gumbel_scale_logit"}:
+            raise ValueError(f"MDCEV state mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
+        current.update(state)
+        model.load_state_dict(current)
         model.eval()
         return model
 
     def save(self, path: str | Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        fitted_scale = float(self.build_model().gumbel_scale.detach().cpu())
+        if (
+            not np.isfinite(self.gumbel_scale)
+            or self.gumbel_scale <= 0
+            or not np.isclose(fitted_scale, self.gumbel_scale, rtol=1e-10, atol=1e-12)
+        ):
+            raise ValueError("MDCEV Gumbel scale metadata and model state disagree")
+        if self.gumbel_scale_mode not in {"fixed_unit", "estimated_mle"}:
+            raise ValueError("Unknown MDCEV Gumbel scale mode")
         arrays = {f"state__{name}": value for name, value in self.state.items()}
         arrays["metadata"] = np.asarray(
             json.dumps(
@@ -113,7 +137,9 @@ class MECHMDCEVFit:
                     "cap": self.cap,
                     "patient_dimension": len(PATIENT_FEATURES),
                     "operational_day_dimension": len(DAY_OPERATIONAL_FEATURES),
-                    "gumbel_scale": 1.0,
+                    "gumbel_scale": fitted_scale,
+                    "gumbel_scale_mode": self.gumbel_scale_mode,
+                    "artifact_version": 2,
                 },
                 separators=(",", ":"),
             )
@@ -132,19 +158,29 @@ class MECHMDCEVFit:
                 for name in archive.files
                 if name.startswith("state__")
             }
-        if metadata.get("name") != NAME or metadata.get("gumbel_scale") != 1.0:
+        if metadata.get("name") != NAME:
             raise ValueError("Not a compatible MECH-DGP bounded-MDCEV fit")
         fingerprint = metadata.get("calibration_fingerprint")
         if not isinstance(fingerprint, str) or len(fingerprint) != 64:
             raise ValueError("MDCEV fit is not bound to a calibration artifact")
-        return cls(
+        scale = float(metadata.get("gumbel_scale", 1.0))
+        mode = str(metadata.get("gumbel_scale_mode", "fixed_unit"))
+        if not np.isfinite(scale) or scale <= 0 or mode not in {"fixed_unit", "estimated_mle"}:
+            raise ValueError("Invalid MDCEV Gumbel scale metadata")
+        fitted = cls(
             int(metadata["selected_rank"]),
             state,
             list(metadata["diagnostics"]),
             fingerprint,
             float(metadata["target"]),
             float(metadata["cap"]),
+            scale,
+            mode,
         )
+        state_scale = float(fitted.build_model().gumbel_scale.detach().cpu())
+        if not np.isclose(state_scale, scale, rtol=1e-10, atol=1e-12):
+            raise ValueError("MDCEV Gumbel scale metadata and model state disagree")
+        return fitted
 
 
 def packed_mdcev_training_data(processed: str | Path, calibration: MECHCalibration) -> PackedMDCEVData:
@@ -321,7 +357,7 @@ class MECHDGP:
                     torch.as_tensor(standardized_patient, dtype=torch.float64),
                     torch.as_tensor(row_day, dtype=torch.float64),
                 )
-            epsilon = draw_centered_gumbel(rng, len(all_patients))
+            epsilon = draw_centered_gumbel(rng, len(all_patients), scale=self.mdcev_fit.gumbel_scale)
             gamma = np.exp(log_gamma.numpy())
             phi = np.exp(deterministic_log_phi.numpy() + epsilon)
             if not np.isfinite(gamma).all() or not np.isfinite(phi).all():
@@ -418,7 +454,10 @@ class MECHDGP:
                     torch.as_tensor(row_day, dtype=torch.float64),
                 )
             gamma = np.exp(log_gamma.numpy())
-            phi = np.exp(deterministic_log_phi.numpy() + draw_centered_gumbel(rng, len(all_patients)))
+            phi = np.exp(
+                deterministic_log_phi.numpy()
+                + draw_centered_gumbel(rng, len(all_patients), scale=self.mdcev_fit.gumbel_scale)
+            )
             _, remainder, _ = _allocate_bounded_batch(
                 gamma,
                 phi,
@@ -427,7 +466,11 @@ class MECHDGP:
                 target=self.mdcev_fit.target,
                 cap=self.mdcev_fit.cap,
             )
-            result[start : start + paths] = float(inventory) - remainder
+            # At the exact no-demand corner the KKT root is G / I.  Finite
+            # bisection can leave the reconstructed demand a few ulps below
+            # zero, so project only that numerical residue back to the
+            # model's physical support.
+            result[start : start + paths] = np.clip(float(inventory) - remainder, 0.0, float(inventory))
         return result
 
     def generate_compact(
@@ -579,6 +622,8 @@ class MECHDGP:
                 "n_train": int(n_train),
                 "n_test": int(n_test),
                 "mdcev_rank": self.mdcev_fit.selected_rank,
+                "gumbel_scale": self.mdcev_fit.gumbel_scale,
+                "gumbel_scale_mode": self.mdcev_fit.gumbel_scale_mode,
                 "G": self.mdcev_fit.target,
                 "patient_cap": self.mdcev_fit.cap,
                 "patient_count_support": "training_max_top_code",

@@ -4,11 +4,13 @@ import pandas as pd
 import pytest
 import torch
 
+import axid_synthetic.generator_mech as generator_mech
 from axid_synthetic.generator_mech import MECHDGP, MECHMDCEVFit
 from axid_synthetic.mdcev_ech import (
     BoundedMDCEV,
     PackedMDCEVData,
     allocate_bounded_mdcev,
+    draw_centered_gumbel,
     effective_parameter_count,
 )
 from axid_synthetic.mech_calibration import (
@@ -28,7 +30,7 @@ from dat_study.tabular import PsiFeatures
 
 
 def test_bic_parameter_counts_are_identified_not_factor_coordinates():
-    assert [effective_parameter_count(rank) for rank in (0, 1, 2)] == [58, 96, 132]
+    assert [effective_parameter_count(rank) for rank in (0, 1, 2)] == [59, 97, 133]
 
 
 def test_calendar_is_derived_from_a_generic_day_without_absolute_year():
@@ -75,6 +77,40 @@ def test_bounded_likelihood_handles_zero_interior_and_cap_with_finite_gradient()
     np.testing.assert_allclose(float(likelihood.detach()), expected, rtol=1e-12)
     (-likelihood).backward()
     assert all(parameter.grad is None or torch.isfinite(parameter.grad).all() for parameter in model.parameters())
+
+
+def test_bounded_likelihood_uses_estimated_nonunit_gumbel_scale():
+    patient = np.zeros((3, 17))
+    day = np.zeros((1, 22))
+    y = np.array([0.0, 2.0, 20.0])
+    data = PackedMDCEVData.from_arrays(patient, day, y, [50.0], [0, 3])
+    model = BoundedMDCEV(rank=2)
+    scale = 1.5
+    model.set_gumbel_scale(scale)
+    likelihood = model.log_likelihood(data)
+    shadow = 280.0 / (50.0 - y.sum())
+    z = (np.log(shadow) + np.log1p(y)) / scale + np.euler_gamma
+    expected = (
+        -np.log(3.0)
+        + np.log1p(3.0 / (50.0 - y.sum()))
+        - np.exp(-z[0])
+        - np.exp(-z[1])
+        - z[1]
+        - np.log(scale)
+        + np.log1p(-np.exp(-np.exp(-z[2])))
+    )
+    np.testing.assert_allclose(float(likelihood.detach()), expected, rtol=1e-12)
+    (-likelihood).backward()
+    assert torch.isfinite(model.gumbel_scale_logit.grad)
+
+
+def test_centered_gumbel_draw_respects_scale_and_mean():
+    scale = 0.37
+    values = draw_centered_gumbel(np.random.default_rng(31), 200_000, scale=scale)
+    assert abs(values.mean()) < 0.004
+    np.testing.assert_allclose(values.std(), np.pi * scale / np.sqrt(6), rtol=0.015)
+    with pytest.raises(ValueError, match="scale"):
+        draw_centered_gumbel(np.random.default_rng(1), 1, scale=0.0)
 
 
 def test_cap_survival_and_gamma_algebra_remain_stable_at_extreme_predictors():
@@ -211,18 +247,35 @@ def _toy_calibration():
     )
 
 
-def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path):
+def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path, monkeypatch):
     calibration = _toy_calibration()
     calibration_path = tmp_path / "calibration.json"
     calibration.save(calibration_path)
     restored = MECHCalibration.load(calibration_path)
     model = BoundedMDCEV(rank=0)
+    model.set_gumbel_scale(0.37)
     fit = MECHMDCEVFit(
         0,
         {k: v.detach().numpy() for k, v in model.state_dict().items()},
         [],
         restored.fingerprint(),
+        gumbel_scale=0.37,
+        gumbel_scale_mode="estimated_mle",
     )
+    fit_path = tmp_path / "mdcev_fit.npz"
+    fit.save(fit_path)
+    fit = MECHMDCEVFit.load(fit_path)
+    np.testing.assert_allclose(fit.gumbel_scale, 0.37, rtol=1e-12)
+    assert fit.gumbel_scale_mode == "estimated_mle"
+    np.testing.assert_allclose(float(fit.build_model().gumbel_scale.detach()), 0.37, rtol=1e-12)
+
+    captured_scales = []
+
+    def capture_gumbel_scale(rng, size, scale=1.0):
+        captured_scales.append(float(scale))
+        return draw_centered_gumbel(rng, size, scale=scale)
+
+    monkeypatch.setattr(generator_mech, "draw_centered_gumbel", capture_gumbel_scale)
     dgp = MECHDGP(restored, fit)
     mismatched = _toy_calibration()
     mismatched.metadata["train_end"] = "2019-12-27"
@@ -264,5 +317,21 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path)
     assert not list(output.glob("*.raw"))
     manifest = json.loads((output / "generation.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "MDCEV-Based Empirically Calibrated Hierarchical DGP"
+    np.testing.assert_allclose(manifest["gumbel_scale"], 0.37, rtol=1e-12)
+    assert manifest["gumbel_scale_mode"] == "estimated_mle"
+    assert captured_scales and set(np.round(captured_scales, 12)) == {0.37}
     schema = json.loads((output / "data_feature_schema.json").read_text(encoding="utf-8"))
     assert schema["demand_grid_step"] is None
+
+
+def test_fixed_unit_legacy_mdcev_fit_without_scale_coordinate_still_loads(tmp_path):
+    calibration = _toy_calibration()
+    model = BoundedMDCEV(rank=0)
+    state = {k: v.detach().numpy() for k, v in model.state_dict().items() if k != "gumbel_scale_logit"}
+    legacy = MECHMDCEVFit(0, state, [], calibration.fingerprint())
+    path = tmp_path / "legacy_fit.npz"
+    legacy.save(path)
+    restored = MECHMDCEVFit.load(path)
+    assert restored.gumbel_scale == 1.0
+    assert restored.gumbel_scale_mode == "fixed_unit"
+    np.testing.assert_allclose(float(restored.build_model().gumbel_scale.detach()), 1.0, rtol=1e-12)
