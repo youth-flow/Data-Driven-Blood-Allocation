@@ -3,7 +3,7 @@
 本分支只保留当前研究流程：
 
 1. 解析 ground truth 的受控合成实验，用于估计误差、逼近误差、渐进一致性和置换不变性；
-2. rank-2 MECH-DGP，用于合成预训练与 PTO-MECH；
+2. rank-2 MECH-DGP，用于 DAT 合成预训练与 MDCEV-PTO；
 3. 2013–2019 训练、2020 冻结测试的真实 P1/P2/P3。
 
 唯一配置是 `configs/new_study.yaml`，唯一总入口是：

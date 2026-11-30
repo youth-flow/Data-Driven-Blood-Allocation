@@ -28,7 +28,13 @@ def test_new_study_config_freezes_data_decision_and_algorithms():
     assert config["mech"]["rank"] == 2
     assert config["mech"]["conditional_draws"] == 2048
     assert config["mech"]["conditional_chunk_paths"] == 256
-    assert config["dat"]["synthetic_pretrain_steps"] == 16384
+    assert config["mech"]["synthetic_pretrain_days"] == 262144
+    assert config["mech"]["synthetic_diagnostic_days"] == 4096
+    assert config["dat"]["pretraining"]["steps"] == 4096
+    assert config["dat"]["pretraining"]["batch_size"] == 128
+    assert config["dat"]["real_training"]["steps"] == 800
+    assert config["transfer"]["lora"]["rank"] == 4
+    assert config["transfer"]["lora"]["alpha"] == 8.0
     assert set(config["dat"]["pretrained_checkpoints"]) == {
         "full",
         "no_self_attention",
@@ -44,8 +50,8 @@ def test_new_study_config_defines_p1_p2_p3_and_two_service_metrics():
     config = load_new_study_config(CONFIG_PATH, repo_root=ROOT)
 
     assert config["groups"]["comparison"] == [
-        "DAT-PT-LoRA",
-        "PTO-MECH",
+        "DAT",
+        "MDCEV-PTO",
         "SAA",
         "wSAA",
         "LQR",
@@ -108,4 +114,7 @@ def test_new_study_cli_dry_run_is_side_effect_free(arguments, expected):
     for key, value in expected.items():
         assert plan[key] == value
     assert plan["test_window"] == ["2020-01-01", "2020-11-30"]
-    assert plan["fixed_real_steps"] == 2048
+    assert plan["synthetic_pretrain_days"] == 262144
+    assert plan["dat_pretraining"]["steps"] == 4096
+    assert plan["dat_real_training"]["steps"] == 800
+    assert plan["lora"]["rank"] == 4

@@ -61,8 +61,11 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
         "test_window": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
         "tau": float(config["decision"]["tau"]),
         "target_inventory": float(config["decision"]["target_inventory"]),
-        "synthetic_pretrain_steps": int(config["dat"]["synthetic_pretrain_steps"]),
-        "fixed_real_steps": int(config["dat"]["fixed_real_steps"]),
+        "synthetic_pretrain_days": int(config["mech"]["synthetic_pretrain_days"]),
+        "synthetic_diagnostic_days": int(config["mech"]["synthetic_diagnostic_days"]),
+        "dat_pretraining": dict(config["dat"]["pretraining"]),
+        "dat_real_training": dict(config["dat"]["real_training"]),
+        "lora": dict(config["transfer"]["lora"]),
         "seeds": list(config["dat"]["seeds"]),
     }
     if args.command == "theory":

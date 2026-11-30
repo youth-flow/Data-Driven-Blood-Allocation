@@ -10,7 +10,7 @@ from axid_synthetic.generator_mech import MECHDGP, MECHMDCEVFit
 from axid_synthetic.mech_calibration import DAY_OPERATIONAL_FEATURES, PATIENT_FEATURES, MECHCalibration
 
 
-def predict_pto_mech(
+def predict_mdcev_pto(
     data,
     calibration_path,
     mdcev_path,
@@ -29,16 +29,16 @@ def predict_pto_mech(
     tau = float(tau)
     draws, chunk_paths, seed = int(draws), int(chunk_paths), int(seed)
     if not 0 < tau < 1 or min(draws, chunk_paths) <= 0:
-        raise ValueError("PTO-MECH requires a valid quantile and positive Monte Carlo sizes")
+        raise ValueError("MDCEV-PTO requires a valid quantile and positive Monte Carlo sizes")
     if getattr(data, "eval_role", None) != "test":
-        raise ValueError("PTO-MECH is evaluated only on the frozen real test fold")
+        raise ValueError("MDCEV-PTO is evaluated only on the frozen real test fold")
     split = getattr(data, "split", {})
     if split.get("evaluation_start") != "2020-01-01" or split.get("evaluation_end") != "2020-11-30":
-        raise ValueError("PTO-MECH requires the frozen 2020 evaluation window")
+        raise ValueError("MDCEV-PTO requires the frozen 2020 evaluation window")
     if list(data.order_num_cols) != list(PATIENT_FEATURES):
-        raise ValueError("PTO-MECH patient feature contract must be the fixed 17-dimensional profile")
+        raise ValueError("MDCEV-PTO patient feature contract must be the fixed 17-dimensional profile")
     if list(data.day_cols) != list(DAY_OPERATIONAL_FEATURES):
-        raise ValueError("PTO-MECH day feature contract must contain the fixed 22 operational variables")
+        raise ValueError("MDCEV-PTO day feature contract must contain the fixed 22 operational variables")
 
     calibration_path, mdcev_path = Path(calibration_path), Path(mdcev_path)
     calibration = MECHCalibration.load(calibration_path)
@@ -65,5 +65,5 @@ def predict_pto_mech(
         )
         quantiles[position] = np.quantile(simulations, tau, method="higher")
     if not np.isfinite(quantiles).all() or (quantiles < 0).any():
-        raise RuntimeError("PTO-MECH produced an invalid conditional quantile")
+        raise RuntimeError("MDCEV-PTO produced an invalid conditional quantile")
     return quantiles[:, None]

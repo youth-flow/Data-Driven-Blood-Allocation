@@ -13,7 +13,8 @@ S4/v10 生成器、配置和执行脚本已从本分支移除。
 
 ## 唯一入口
 
-先校验完整配置，再派发任务；`--dry-run` 只打印计划，不写文件。
+所有正式命令均在 `attention` conda 环境中运行。入口先校验完整配置，再派发任务；`--dry-run`
+只打印计划，不写文件。
 
 ```powershell
 python scripts/run_new_study.py --dry-run theory
@@ -49,24 +50,36 @@ MECH-DGP 只承担合成预训练数据的生成，不作为合成性能试验�
 
 1. `calibrate`：用真实训练期校准患者层、日级层和相关结构。
 2. `fit-mdcev`：固定 MDCEV `rank=2`。
-3. `generate`：生成 524,288 个预训练日和 2,048 个诊断日。
-4. `pretrain`：Full、No-SA、No-State-Patient、Mean-Pool、Sum-Pool 各自固定 16,384 个优化步，
+3. `generate`：一次生成 262,144 个预训练日和 4,096 个独立诊断日，五种结构共同复用。
+4. `pretrain`：DAT、No-SA、No-State-Patient、Mean-Pool、Sum-Pool 各自固定 4,096 个优化步，
    保存五个结构匹配的 DAT 基座检查点。
 
-PTO-MECH 的条件蒙特卡洛固定为 2,048 条路径，每块 256 条；这两个数是算法预算，不参与调参。
+MDCEV-PTO 的条件蒙特卡洛固定为 2,048 条路径，每块 256 条；这两个数是算法预算，不参与调参。
 真实数据的主迁移方法为 LoRA；全参数微调和仅合成训练只作为 P2 消融。
+
+DAT 固定为宽度 64、4 头、1 层患者 self-attention 和 1 层状态-患者 cross-attention；患者编码器为
+`17-64-64`，日级编码器为 `23-64-64`，融合 FFN 为 `64-128-64`，标量输出为 0.9 分位数。
+模型共 61,313 个基础参数，dropout 固定为 0，输出限制在 `[0,70]`。
+
+合成预训练采用 batch 128、AdamW、学习率 `1e-3`、weight decay `1e-4`、256 步 warmup 和
+cosine 衰减至 `1e-4`；4,096 步使每个结构恰好看到 524,288 个日场景，即完整合成集 2 遍。
+真实 DAT 使用 rank 4、alpha 8 的 LoRA，覆盖患者编码器、两类 attention、日级编码器、融合 FFN
+和输出头，共训练 6,564 个 adapter 参数。微调使用 batch 64、固定 800 步、学习率 `5e-4`、
+80 步 warmup、cosine 衰减至 `5e-5`，不划分验证集。
 
 ### P1：方法对比
 
-`DAT-PT-LoRA`、`PTO-MECH`、`SAA`、`wSAA`、`LQR`、`GBQR`、`DeepQR`、
+`DAT`、`MDCEV-PTO`、`SAA`、`wSAA`、`LQR`、`GBQR`、`DeepQR`、
 `DeepSets-ETO` 和 `DAT-Scratch`。`DeepSets-ETO` 对应仓库现有的 `Set-ETO` 实现。
+
+其中 `DAT` 专指“MECH-DGP 合成预训练 + 真实数据 LoRA 微调”的完整主方法；`MDCEV-PTO`
+专指“rank-2 MDCEV 参数估计 + 条件模拟 + 分位数决策”的结构化 predict-then-optimize 方法。
 
 ### P2：消融实验
 
-结构面板：`Full`、`No-SA`、`No-State-Patient`、`Mean-Pool`、`Sum-Pool`，全部采用同一
-MECH 预训练与 LoRA 迁移。迁移面板：`DAT-Scratch`、`Synthetic-Only`、`PT-Full-FT`、
-`PT-LoRA`，全部采用完整 DAT 结构。`Full` 与 `PT-LoRA` 是两个面板共享的同一基准单元，
-代码只拟合一次并复用同一预测，也不把两个名称重复计入多重检验。
+结构面板：`DAT`、`No-SA`、`No-State-Patient`、`Mean-Pool`、`Sum-Pool`，全部采用同一
+MECH 预训练与 LoRA 迁移。迁移面板：`DAT`、`DAT-Scratch`、`Synthetic-Only`、`PT-Full-FT`，
+全部采用完整 DAT 结构。两个面板共享唯一的 `DAT` 基准单元，不设置重复别名。
 
 `No-State-Patient` 对应常量 cross query：保留患者贡献，但去掉由日级状态调节的患者权重。
 

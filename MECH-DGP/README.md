@@ -13,7 +13,7 @@ MECH-DGP 是真实实验的合成预训练桥接层，不承担 P1/P2/P3 性能�
 
 - `mech_calibration.py`：经验分布、条件模型和相关结构校准；
 - `mdcev_ech.py`：rank-2 有界 MDCEV 极大似然；
-- `generator_mech.py`：合成预训练数据与 PTO-MECH 条件模拟。
+- `generator_mech.py`：合成预训练数据与 MDCEV-PTO 条件模拟。
 
 唯一执行入口在仓库根目录：
 

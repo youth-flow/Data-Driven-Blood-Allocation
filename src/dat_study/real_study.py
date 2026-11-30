@@ -88,9 +88,9 @@ def _comparison_spec(label):
     canonical = {"DeepSets-ETO": "Set-ETO", "Set-Transformer-ETO": "DAT-Scratch"}.get(label, label)
     if canonical in BASELINE_CONFIGS:
         return {"kind": "baseline", "backend": canonical}
-    if canonical == "PTO-MECH":
-        return {"kind": "PTO-MECH"}
-    if canonical == "DAT-PT-LoRA":
+    if canonical == "MDCEV-PTO":
+        return {"kind": "MDCEV-PTO"}
+    if canonical == "DAT":
         return {"kind": "DAT", "transfer_mode": "lora", "ablation": "full", "information": "full"}
     if canonical == "DAT-Scratch":
         return {"kind": "DAT", "transfer_mode": "scratch", "ablation": "full", "information": "full"}
@@ -103,7 +103,7 @@ def experiment_plan(config, group):
         return [{"label": label, **_comparison_spec(label)} for label in config["groups"]["comparison"]]
     if group == "ablation":
         mapping = {
-            "Full": ("lora", "full"),
+            "DAT": ("lora", "full"),
             "No-SA": ("lora", "no_self_attention"),
             "No-State-Patient": ("lora", "no_day_query"),
             "No-Cross": ("lora", "no_day_query"),
@@ -112,7 +112,6 @@ def experiment_plan(config, group):
             "DAT-Scratch": ("scratch", "full"),
             "Synthetic-Only": ("synthetic_only", "full"),
             "PT-Full-FT": ("full_finetune", "full"),
-            "PT-LoRA": ("lora", "full"),
         }
         cells = []
         for label in config["groups"]["ablation"]:
@@ -160,9 +159,21 @@ def _common_model_config(selected, config, data, seed):
 
 def _dat_config(config, data, seed, cell, *, pretraining=False):
     selected = load_config(_path(config["dat"]["config"]))
-    key = "synthetic_pretrain_steps" if pretraining else "fixed_real_steps"
-    steps = int(config["dat"].get(key, 16384 if pretraining else 2048))
-    selected = _fixed_steps(selected, steps, len(data.daily_split("train")), config["dat"].get("batch_size"))
+    schedule = config["dat"]["pretraining" if pretraining else "real_training"]
+    selected = _fixed_steps(
+        selected,
+        int(schedule["steps"]),
+        len(data.daily_split("train")),
+        int(schedule["batch_size"]),
+    )
+    training = selected["training"]
+    for key in ("learning_rate", "minimum_lr", "warmup_steps", "warmup_start_lr", "weight_decay"):
+        if key in schedule:
+            training[key] = schedule[key]
+    if not pretraining:
+        mode = cell.get("transfer_mode", "lora")
+        profile = schedule["profiles"].get(mode, schedule["profiles"]["lora"])
+        training.update(profile)
     selected = _common_model_config(selected, config, data, seed)
     selected["ablation"] = cell.get("ablation", "full")
     selected["information"] = cell.get("information", "full")
@@ -181,7 +192,7 @@ def _transfer_settings(config, cell):
         if not sidecar.is_file():
             raise ValueError(f"Pretraining checkpoint has no provenance sidecar: {checkpoint}")
         provenance = json.loads(sidecar.read_text(encoding="utf-8"))
-        expected_steps = 2 if _is_smoke_runtime(config) else int(config["dat"]["synthetic_pretrain_steps"])
+        expected_steps = 2 if _is_smoke_runtime(config) else int(config["dat"]["pretraining"]["steps"])
         if not (
             provenance.get("complete")
             and provenance.get("variant") == variant
@@ -276,16 +287,18 @@ def _fit_cell(cell, config, data, seed, smoke):
         selected = load_config(ROOT / BASELINE_CONFIGS[method])
         if method in STOCHASTIC_BASELINES:
             selected = _fixed_steps(
-                selected, 2 if smoke else int(config["dat"]["fixed_real_steps"]), len(data.daily_split("train"))
+                selected,
+                2 if smoke else int(config["dat"]["real_training"]["steps"]),
+                len(data.daily_split("train")),
             )
         selected = _common_model_config(selected, config, data, seed)
         prediction, result, artifact = fit_predict(method, data, selected)
         return prediction[:, 0], result, artifact
-    if cell["kind"] == "PTO-MECH":
-        from .pto_mech import predict_pto_mech
+    if cell["kind"] == "MDCEV-PTO":
+        from .mdcev_pto import predict_mdcev_pto
 
         mech = config["mech"]
-        prediction = predict_pto_mech(
+        prediction = predict_mdcev_pto(
             data,
             _path(mech["calibration_artifact"]),
             _path(mech["mdcev_artifact"]),
@@ -419,9 +432,7 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
             row[f"{metric}_seed_sd"] = float(frame[metric].std(ddof=1)) if len(frame) > 1 else 0.0
         summary.append(row)
     pd.DataFrame(summary).to_csv(output / "summary.csv", index=False)
-    reference = {"comparison": config["evaluation"]["primary_reference"], "ablation": "Full", "information": "L3"}[
-        group
-    ]
+    reference = {"comparison": config["evaluation"]["primary_reference"], "ablation": "DAT", "information": "L3"}[group]
     if reference not in arrays:
         raise ValueError(f"Primary reference {reference} is absent from {group}")
     bootstrap = config["evaluation"]["bootstrap"]

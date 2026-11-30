@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import dat_study.pto_mech as pto
+import dat_study.mdcev_pto as pto
 from axid_synthetic.mech_calibration import DAY_OPERATIONAL_FEATURES, PATIENT_FEATURES
 
 
@@ -33,7 +33,7 @@ def _fold():
     )
 
 
-def test_predict_pto_mech_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
+def test_predict_mdcev_pto_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
     monkeypatch.setattr(pto.MECHMDCEVFit, "load", lambda _: SimpleNamespace(selected_rank=2))
@@ -47,7 +47,7 @@ def test_predict_pto_mech_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
             return np.array([1.0, 3.0, 2.0, 4.0]) + len(patients)
 
     monkeypatch.setattr(pto, "MECHDGP", FakeMechanism)
-    result = pto.predict_pto_mech(
+    result = pto.predict_mdcev_pto(
         _fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4, chunk_paths=2, seed=17
     )
     assert result.shape == (2, 1)
@@ -58,8 +58,8 @@ def test_predict_pto_mech_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
     assert calls[1][3]["seed"] == 18
 
 
-def test_predict_pto_mech_rejects_nonprotocol_rank(monkeypatch, tmp_path):
+def test_predict_mdcev_pto_rejects_nonprotocol_rank(monkeypatch, tmp_path):
     monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
     monkeypatch.setattr(pto.MECHMDCEVFit, "load", lambda _: SimpleNamespace(selected_rank=1))
     with pytest.raises(ValueError, match="rank at two"):
-        pto.predict_pto_mech(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)
+        pto.predict_mdcev_pto(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)

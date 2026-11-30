@@ -37,8 +37,8 @@ GROUP_IDS = {"P1": "comparison", "P2": "ablation", "P3": "information"}
 BRIDGE_STAGES = ("calibrate", "fit-mdcev", "generate", "pretrain")
 REQUIRED_METRICS = {"MeanCost", "Coverage_0.9", "SL_280", "Pinball", "P_vs_SAA"}
 EXPECTED_COMPARISON = (
-    "DAT-PT-LoRA",
-    "PTO-MECH",
+    "DAT",
+    "MDCEV-PTO",
     "SAA",
     "wSAA",
     "LQR",
@@ -48,7 +48,7 @@ EXPECTED_COMPARISON = (
     "DAT-Scratch",
 )
 EXPECTED_ABLATION = (
-    "Full",
+    "DAT",
     "No-SA",
     "No-State-Patient",
     "Mean-Pool",
@@ -56,7 +56,17 @@ EXPECTED_ABLATION = (
     "DAT-Scratch",
     "Synthetic-Only",
     "PT-Full-FT",
-    "PT-LoRA",
+)
+
+EXPECTED_LORA_TARGETS = (
+    "patient_encoder.mlp.net.*",
+    "self_attention.in_proj_weight",
+    "self_attention.out_proj",
+    "day_encoder.net.*",
+    "cross_attention.in_proj_weight",
+    "cross_attention.out_proj",
+    "day_ffn.net.*",
+    "head",
 )
 
 
@@ -227,23 +237,62 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         raise NewStudyConfigError("MECH-DGP may only be used as the synthetic-pretraining bridge")
     if mech["rank"] != 2:
         raise NewStudyConfigError("MDCEV rank is frozen at 2")
-    if int(mech["synthetic_pretrain_days"]) <= 0 or int(mech["synthetic_diagnostic_days"]) <= 0:
-        raise NewStudyConfigError("Synthetic day counts must be positive")
+    if (int(mech["synthetic_pretrain_days"]), int(mech["synthetic_diagnostic_days"])) != (262144, 4096):
+        raise NewStudyConfigError("MECH pretraining uses 262144 training days and 4096 diagnostic days")
     if int(mech["conditional_draws"]) != 2048 or int(mech["conditional_chunk_paths"]) != 256:
-        raise NewStudyConfigError("PTO-MECH Monte Carlo is frozen at 2048 draws in chunks of 256 paths")
+        raise NewStudyConfigError("MDCEV-PTO Monte Carlo is frozen at 2048 draws in chunks of 256 paths")
 
     dat = _mapping(config["dat"], "dat")
     _require(
         dat,
-        {"config", "pretrained_checkpoints", "synthetic_pretrain_steps", "fixed_real_steps", "batch_size", "seeds"},
+        {"config", "config_sha256", "pretrained_checkpoints", "pretraining", "real_training", "seeds"},
         "dat",
     )
-    if (
-        int(dat["synthetic_pretrain_steps"]) != 16384
-        or int(dat["fixed_real_steps"]) <= 0
-        or int(dat["batch_size"]) <= 0
-    ):
-        raise NewStudyConfigError("DAT uses 16384 synthetic pretraining steps and positive real steps/batch size")
+    pretraining = _mapping(dat["pretraining"], "dat.pretraining")
+    optimizer_keys = {
+        "steps",
+        "batch_size",
+        "learning_rate",
+        "minimum_lr",
+        "warmup_steps",
+        "warmup_start_lr",
+        "weight_decay",
+    }
+    _require(pretraining, optimizer_keys, "dat.pretraining")
+    expected_pretraining = {
+        "steps": 4096,
+        "batch_size": 128,
+        "learning_rate": 0.001,
+        "minimum_lr": 0.0001,
+        "warmup_steps": 256,
+        "warmup_start_lr": 0.00001,
+        "weight_decay": 0.0001,
+    }
+    if any(float(pretraining[key]) != value for key, value in expected_pretraining.items()):
+        raise NewStudyConfigError("DAT pretraining optimizer differs from the frozen 4096-step profile")
+    real_training = _mapping(dat["real_training"], "dat.real_training")
+    _require(
+        real_training,
+        {"steps", "batch_size", "warmup_steps", "warmup_start_lr", "weight_decay", "profiles"},
+        "dat.real_training",
+    )
+    expected_real = {
+        "steps": 800,
+        "batch_size": 64,
+        "warmup_steps": 80,
+        "warmup_start_lr": 0.00001,
+        "weight_decay": 0.0001,
+    }
+    if any(float(real_training[key]) != value for key, value in expected_real.items()):
+        raise NewStudyConfigError("DAT real-data optimizer differs from the frozen 800-step profile")
+    profiles = _mapping(real_training["profiles"], "dat.real_training.profiles")
+    expected_profiles = {
+        "lora": {"learning_rate": 0.0005, "minimum_lr": 0.00005},
+        "scratch": {"learning_rate": 0.001, "minimum_lr": 0.0001},
+        "full_finetune": {"learning_rate": 0.0002, "minimum_lr": 0.00002},
+    }
+    if profiles != expected_profiles:
+        raise NewStudyConfigError("DAT transfer learning-rate profiles differ from the frozen design")
     if any(not isinstance(seed, int) for seed in _unique_sequence(dat["seeds"], "dat.seeds")):
         raise NewStudyConfigError("DAT seeds must be integers")
     checkpoints = _mapping(dat["pretrained_checkpoints"], "dat.pretrained_checkpoints")
@@ -257,9 +306,10 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         raise NewStudyConfigError("LoRA is the primary real-data transfer mode")
     lora = _mapping(transfer["lora"], "transfer.lora")
     _require(lora, {"rank", "alpha", "target_modules"}, "transfer.lora")
-    if int(lora["rank"]) <= 0 or float(lora["alpha"]) <= 0:
-        raise NewStudyConfigError("LoRA rank and alpha must be positive")
-    _unique_sequence(lora["target_modules"], "transfer.lora.target_modules")
+    if (int(lora["rank"]), float(lora["alpha"])) != (4, 8.0):
+        raise NewStudyConfigError("DAT LoRA is frozen at rank=4 and alpha=8")
+    if _unique_sequence(lora["target_modules"], "transfer.lora.target_modules") != EXPECTED_LORA_TARGETS:
+        raise NewStudyConfigError("DAT LoRA target modules differ from the frozen design")
 
     groups = _mapping(config["groups"], "groups")
     _require(groups, {"comparison", "ablation", "information", "information_columns"}, "groups")
@@ -305,6 +355,8 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         or int(bootstrap["robustness_block_days"]) != 14
     ):
         raise NewStudyConfigError("Evaluation requires paired moving-block bootstrap: 2000 repeats, blocks 7 and 14")
+    if evaluation["primary_reference"] != "DAT":
+        raise NewStudyConfigError("DAT must be the primary real-study reference")
 
     output = _mapping(config["output"], "output")
     _require(output, {"root", "artifact_dir", "require_manifest_hashes"}, "output")
@@ -324,6 +376,12 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     }
     for section, key in path_keys:
         config[section][key] = _path_within_repo(config[section][key], f"{section}.{key}", root)
+    dat_config = Path(config["dat"]["config"])
+    dat_payload = yaml.safe_load(dat_config.read_text(encoding="utf-8"))
+    canonical = json.dumps(dat_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if digest != str(config["dat"]["config_sha256"]):
+        raise NewStudyConfigError("DAT architecture config hash mismatch")
     config["dat"]["pretrained_checkpoints"] = {
         variant: _path_within_repo(path, f"dat.pretrained_checkpoints.{variant}", root)
         for variant, path in config["dat"]["pretrained_checkpoints"].items()

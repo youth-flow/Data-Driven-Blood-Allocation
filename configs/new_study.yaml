@@ -41,8 +41,8 @@ mech:
   calibration_artifact: outputs/new/artifacts/mech_calibration.json
   mdcev_artifact: outputs/new/artifacts/mech_mdcev_rank2.npz
   synthetic_root: outputs/new/artifacts/mech_pretraining
-  synthetic_pretrain_days: 524288
-  synthetic_diagnostic_days: 2048
+  synthetic_pretrain_days: 262144
+  synthetic_diagnostic_days: 4096
   conditional_draws: 2048
   conditional_chunk_paths: 256
   seed: 2026111401
@@ -55,22 +55,38 @@ mech:
 
 dat:
   config: DAT/configs/main.yaml
+  config_sha256: 3aac736f3c35b221e082b3c51619db025dce2f4ed2661dab2b5fafa3f1a1dba9
   pretrained_checkpoints:
     full: outputs/new/artifacts/dat_mech_pretrained_full.pt
     no_self_attention: outputs/new/artifacts/dat_mech_pretrained_no_self_attention.pt
     no_day_query: outputs/new/artifacts/dat_mech_pretrained_no_day_query.pt
     mean_pool: outputs/new/artifacts/dat_mech_pretrained_mean_pool.pt
     sum_pool: outputs/new/artifacts/dat_mech_pretrained_sum_pool.pt
-  synthetic_pretrain_steps: 16384
-  fixed_real_steps: 2048
-  batch_size: 64
+  pretraining:
+    steps: 4096
+    batch_size: 128
+    learning_rate: 0.001
+    minimum_lr: 0.0001
+    warmup_steps: 256
+    warmup_start_lr: 0.00001
+    weight_decay: 0.0001
+  real_training:
+    steps: 800
+    batch_size: 64
+    warmup_steps: 80
+    warmup_start_lr: 0.00001
+    weight_decay: 0.0001
+    profiles:
+      lora: {learning_rate: 0.0005, minimum_lr: 0.00005}
+      scratch: {learning_rate: 0.001, minimum_lr: 0.0001}
+      full_finetune: {learning_rate: 0.0002, minimum_lr: 0.00002}
   seeds: [20261130, 20261131, 20261132, 20261133, 20261134]
 
 transfer:
   primary_mode: lora
   lora:
-    rank: 8
-    alpha: 16.0
+    rank: 4
+    alpha: 8.0
     target_modules:
       - patient_encoder.mlp.net.*
       - self_attention.in_proj_weight
@@ -85,8 +101,8 @@ transfer:
 
 groups:
   comparison:
-    - DAT-PT-LoRA
-    - PTO-MECH
+    - DAT
+    - MDCEV-PTO
     - SAA
     - wSAA
     - LQR
@@ -95,7 +111,7 @@ groups:
     - DeepSets-ETO
     - DAT-Scratch
   ablation:
-    - Full
+    - DAT
     - No-SA
     - No-State-Patient
     - Mean-Pool
@@ -103,7 +119,6 @@ groups:
     - DAT-Scratch
     - Synthetic-Only
     - PT-Full-FT
-    - PT-LoRA
   information:
     L0:
       day_groups: [calendar, history, inventory]
@@ -149,7 +164,7 @@ evaluation:
     replicates: 2000
     block_days: 7
     robustness_block_days: 14
-  primary_reference: DAT-PT-LoRA
+  primary_reference: DAT
   multiplicity: holm
 
 output:
