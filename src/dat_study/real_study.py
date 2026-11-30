@@ -491,7 +491,7 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         "name": GROUP_NAMES[group],
         "config_hash": config.get("_meta", {}).get("config_hash"),
         "data_identity": data.identity,
-        "evaluation_period": [config["data"]["test_start"], config["data"]["test_end"]],
+        "evaluation_period": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
         "training_protocol": "fixed_steps_no_validation",
         "metrics": ["MeanCost", f"Coverage_{tau:g}", f"SL_{target:g}", "Pinball", "P_vs_SAA"],
         "forbidden_metrics": ["P_Oracle"],
