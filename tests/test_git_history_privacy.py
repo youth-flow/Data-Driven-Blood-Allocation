@@ -91,6 +91,7 @@ def test_unknown_and_binary_file_types_fail_closed():
         "src/results/metrics.yaml",
         "src/../data/private.py",
         "data/processed/data.csv",
+        "Data/processed/data.csv",
     ):
         assert not module.allowed(name)
 
@@ -122,7 +123,5 @@ def test_frozen_v10_release_allowlist_is_exact():
     )
     for name in rejected:
         assert not module.allowed(name)
-    assert not module.content_problems(
-        "outputs/axid_v10_fast/oracle/prediction.npy", b"\x93NUMPY\0"
-    )
+    assert not module.content_problems("outputs/axid_v10_fast/oracle/prediction.npy", b"\x93NUMPY\0")
     assert module.content_problems("docs/unreviewed.bin", b"\0")

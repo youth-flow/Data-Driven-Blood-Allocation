@@ -19,15 +19,15 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture(scope="module")
 def v8(tmp_path_factory):
     folder = tmp_path_factory.mktemp("axidv8") / "fold"
-    ref = yaml.safe_load((ROOT / "synthetic/configs/reference_v8.yaml").read_text(encoding="utf-8"))
+    ref = yaml.safe_load((ROOT / "MECH-DGP/configs/reference_v8.yaml").read_text(encoding="utf-8"))
     ref.update(data_seed=12345, n_train=64, n_test=24)
     generate_performance(ref, folder)
     return FoldData(folder)
 
 
 def test_contract_data(v8):
-    p = yaml.safe_load((ROOT / "synthetic/configs/confirmed_protocol_v8.yaml").read_text(encoding="utf-8"))
-    r = yaml.safe_load((ROOT / "synthetic/configs/reference_v8.yaml").read_text(encoding="utf-8"))
+    p = yaml.safe_load((ROOT / "MECH-DGP/configs/confirmed_protocol_v8.yaml").read_text(encoding="utf-8"))
+    r = yaml.safe_load((ROOT / "MECH-DGP/configs/reference_v8.yaml").read_text(encoding="utf-8"))
     out = validate_contract(p, r)
     assert out == {"status": "frozen", "methods": 8, "variants": 8, "levels": 4, "d_model": 64}
     assert v8.schema["schema_version"] == "synthetic_axid_dc_v8"

@@ -9,7 +9,7 @@ from scipy.stats import binom
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(ROOT / "synthetic/src"))
+sys.path.insert(0, str(ROOT / "MECH-DGP/src"))
 
 from axid_synthetic.generator_v3 import mechanism_features, new_parameters, sigmoid  # noqa: E402
 from axid_synthetic.oracle import _GH_25  # noqa: E402

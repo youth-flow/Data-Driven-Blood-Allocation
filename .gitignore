@@ -1,9 +1,10 @@
 # Private local inputs, clinical references and all experiment outputs.
-/data/*
-!/data/数据预处理.py
+/Data/*
+!/Data/数据预处理.py
 /outputs/
 /output/
-/synthetic/generated/
+/tmp/
+/MECH-DGP/generated/
 /参考文献/
 /理论保证/
 **/outputs/

@@ -24,7 +24,7 @@ def main(argv=None):
     parser.add_argument("--family", choices=["theory", "performance", "all"], default="all")
     parser.add_argument("--group", choices=[*THEORY, *PERFORMANCE, "all"], default="all")
     parser.add_argument("--name", required=True)
-    parser.add_argument("--protocol", type=Path, default=root / "synthetic/configs/confirmed_protocol_v8.yaml")
+    parser.add_argument("--protocol", type=Path, default=root / "MECH-DGP/configs/confirmed_protocol_v8.yaml")
     parser.add_argument("--output-root", type=Path, default=root / "outputs")
     parser.add_argument("--methods", nargs="+")
     parser.add_argument("--repetitions", type=int)
@@ -61,8 +61,22 @@ def main(argv=None):
     if args.methods and any(x not in METHODS or x == "Historical-Receipt" for x in args.methods):
         raise ValueError("Unknown method or unavailable historical receipts")
     protocol = yaml.safe_load(args.protocol.read_text(encoding="utf-8"))
-    reference = "reference_v8.yaml" if "v8" in args.protocol.name else "reference_v7_final.yaml" if "final" in args.protocol.name else "reference_v7.yaml" if "v7" in args.protocol.name else "reference_v6.yaml" if "v6" in args.protocol.name else "reference_v4.yaml" if "v4" in args.protocol.name else "reference_v3.yaml" if "v3" in args.protocol.name else "reference.yaml"
-    generator = yaml.safe_load((root / "synthetic" / "configs" / reference).read_text(encoding="utf-8"))
+    reference = (
+        "reference_v8.yaml"
+        if "v8" in args.protocol.name
+        else "reference_v7_final.yaml"
+        if "final" in args.protocol.name
+        else "reference_v7.yaml"
+        if "v7" in args.protocol.name
+        else "reference_v6.yaml"
+        if "v6" in args.protocol.name
+        else "reference_v4.yaml"
+        if "v4" in args.protocol.name
+        else "reference_v3.yaml"
+        if "v3" in args.protocol.name
+        else "reference.yaml"
+    )
+    generator = yaml.safe_load((root / "MECH-DGP" / "configs" / reference).read_text(encoding="utf-8"))
     gen_version = int(generator.get("generator_version", 0))
     if gen_version == 9:
         from .contract_v8 import validate_contract

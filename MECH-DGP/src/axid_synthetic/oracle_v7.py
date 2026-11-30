@@ -1,6 +1,5 @@
 """AXID-DC v7 Full Oracle over hidden A+ and shared doctor-choice shock."""
 
-
 import numpy as np
 import pandas as pd
 

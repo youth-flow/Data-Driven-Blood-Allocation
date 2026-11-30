@@ -10,7 +10,7 @@ if os.name == "nt":
     os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
 
 ROOT = Path(__file__).resolve().parents[1]
-for source in (ROOT / "src", ROOT / "synthetic/src"):
+for source in (ROOT / "src", ROOT / "MECH-DGP/src"):
     sys.path.insert(0, str(source))
 from axid_synthetic.study import main  # noqa: E402
 

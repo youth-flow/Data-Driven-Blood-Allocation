@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_compact_fold_and_dat_smoke(tmp_path):
-    reference = yaml.safe_load((ROOT / "synthetic/configs/reference_v10.yaml").read_text(encoding="utf-8"))
+    reference = yaml.safe_load((ROOT / "MECH-DGP/configs/reference_v10.yaml").read_text(encoding="utf-8"))
     reference.update(n_train=64, n_test=16, train_seed=1234, test_seed=5678, export_csv=False)
     folder = tmp_path / "v10_compact"
     generate_performance(reference, folder)
@@ -48,7 +48,7 @@ def test_compact_fold_and_dat_smoke(tmp_path):
 
 
 def test_v10_information_gates_match_the_frozen_hierarchy(tmp_path):
-    reference = yaml.safe_load((ROOT / "synthetic/configs/reference_v10.yaml").read_text(encoding="utf-8"))
+    reference = yaml.safe_load((ROOT / "MECH-DGP/configs/reference_v10.yaml").read_text(encoding="utf-8"))
     reference.update(n_train=8, n_test=4, train_seed=901, test_seed=902, export_csv=False)
     folder = tmp_path / "v10_information"
     generate_performance(reference, folder)

@@ -82,12 +82,7 @@ def summarize_outcomes(outcomes):
     cost = _vector(outcomes["cost"], "cost")
     coverage = np.asarray(outcomes["coverage"])
     service = np.asarray(outcomes["service"])
-    if (
-        coverage.ndim != 1
-        or coverage.shape != cost.shape
-        or service.ndim != 1
-        or service.shape != cost.shape
-    ):
+    if coverage.ndim != 1 or coverage.shape != cost.shape or service.ndim != 1 or service.shape != cost.shape:
         raise ValueError("coverage and service must be one-dimensional arrays aligned with cost")
     return {
         "MeanCost": float(cost.mean()),
@@ -129,9 +124,7 @@ def evaluate_single_method(
     if demand.shape != inventory.shape:
         raise ValueError("demand and inventory must have equal shapes")
     method = daily_outcomes(prediction, demand, inventory, tau=tau, target=target)
-    saa = daily_outcomes(
-        saa_prediction(training_demand, len(demand), tau), demand, inventory, tau=tau, target=target
-    )
+    saa = daily_outcomes(saa_prediction(training_demand, len(demand), tau), demand, inventory, tau=tau, target=target)
     oracle = daily_outcomes(oracle_prediction, demand, inventory, tau=tau, target=target)
     pf = perfect_foresight_outcomes(demand, inventory, tau=tau, target=target)
     method_summary = summarize_outcomes(method)
@@ -199,11 +192,7 @@ def paired_bootstrap(
     coverage_matrix = np.stack([coverages[name] for name in names])
     rng = np.random.default_rng(seed)
     draws = {
-        name: {
-            metric: []
-            for metric in ("MeanCost", "Coverage_0.9", "SL_G", "P_PF", "P_Oracle")
-        }
-        for name in names
+        name: {metric: [] for metric in ("MeanCost", "Coverage_0.9", "SL_G", "P_PF", "P_Oracle")} for name in names
     }
     for start in range(0, replications, chunk_size):
         width = min(chunk_size, replications - start)

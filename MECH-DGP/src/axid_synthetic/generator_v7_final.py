@@ -1,4 +1,4 @@
-"""AXID-DC v8: HB-context two-level doctor-choice synthetic demand."""
+"""AXID-DC v7-Final: two-level priority-based doctor-choice synthetic demand."""
 
 from pathlib import Path
 import hashlib
@@ -6,16 +6,16 @@ import json
 import numpy as np
 import pandas as pd
 
-SCHEMA = "synthetic_axid_dc_v8"
-GENERATOR = "AXID-DC v8"
-ORDER_NUM = ["u", "r", "hb"]
+SCHEMA = "synthetic_axid_dc_v7_final"
+GENERATOR = "AXID-DC v7-Final-Final"
+ORDER_NUM = ["u", "r", "s"]
 DAY = [
     "planned_load",
     "emergency_load",
     "n_registered",
     "request_use_sum",
     "risk_sum",
-    "hb_shortage_sum",
+    "type_sum",
 ]
 UPPER = 61.0
 
@@ -29,35 +29,43 @@ def draw_profiles(rng, cp, ce, count):
         return np.empty((0, 3), dtype=float)
     u = rng.beta(2.0, 2.0, count)
     r = rng.beta(2.0, 3.0, count)
-    hb = rng.beta(2.0, 2.0, count)
-    return np.column_stack([u, r, hb]).astype(float)
+    s = rng.binomial(1, sigmoid(-0.15 + 0.6 * ce - 0.35 * cp), count)
+    return np.column_stack([u, r, s]).astype(float)
 
 
 def mechanism(A, b, cp, ce, inventory):
-    u, r, hb = A.T
-    shortage = 1.0 - hb
-    zeta = 1.5 * r + 0.75 * u + 0.5 * shortage + 0.75 * shortage**2
-    zeta += 0.75 * r * shortage + 0.5 * (1.0 - b)
+    u, r, s = A.T
+    zeta = 2.0 * r + u + 0.5 * s + 0.5 * (1.0 - b)
     diff = zeta[None, :] - zeta[:, None]
     crowding = (np.maximum(diff, 0.0) * u[None, :]).sum(1) / 10.0
-    T = -crowding
-    rt = r + 0.4 * shortage + 0.6 * T
-    g1 = 0.5 + 0.3 * cp
-    g2 = 0.5 * (ce + 1.0)
     scarcity = sigmoid((270.0 - inventory) / 12.0)
-    e = -((u - g1) ** 2) / (2.0 * 0.22**2) + 1.5 * g2 * rt + 0.4 * scarcity * zeta
-    omega = np.exp(e - e.max())
+    T = -scarcity * crowding
+    d = (1.0 - s) * cp + s * ce
+    m = 0.5 + 0.3 * cp
+    match = -((u - m) ** 2) / (2.0 * 0.18**2) + 1.5 * d + 0.3 * u
+    omega = np.exp(match - match.max())
     omega /= omega.sum()
-    R = float(omega @ rt)
-    return zeta, T, rt, omega, R, scarcity
+    lam = 0.25 + 0.65 * scarcity
+    return zeta, T, omega, lam
 
 
 def action_probabilities(A, b, cp, ce, inventory, shock):
-    zeta, T, _, _, R, scarcity = mechanism(A, b, cp, ce, inventory)
-    h = -1.9 + 0.35 * zeta + 3.0 * scarcity * T + 2.4 * R + 0.175 * shock
+    u, r, s = A.T
+    zeta, T, omega, lam = mechanism(A, b, cp, ce, inventory)
+    h = (
+        -0.5
+        + 0.8 * u
+        + 0.65 * r
+        + 0.15 * s
+        + 0.4 * (1.0 - b)
+        + 6.0 * T
+        + 5.0 * omega * r
+        - lam * (1.0 - 0.65 * r)
+        + 0.35 * shock
+    )
     utilities = np.zeros((len(A), 7))
     for y in range(1, 7):
-        utilities[:, y] = -0.7 + y * h - 0.105 * y * y
+        utilities[:, y] = -0.7 + 0.5 * y * h - 0.105 * y * y
     utilities -= utilities.max(1, keepdims=True)
     probabilities = np.exp(utilities)
     probabilities /= probabilities.sum(1, keepdims=True)
@@ -84,7 +92,7 @@ def day_sample(rng):
     actions = sample_actions(all_patients, b, cp, ce, inventory, shock, rng)
     demand = float(actions.sum() + rng.uniform(0.0, 1.0))
     if not 0.0 <= demand <= UPPER:
-        raise RuntimeError("AXID-DC v8 demand violated the hard support")
+        raise RuntimeError("AXID-DC v7-Final-Final demand violated the hard support")
     known = float(actions[:n_old].sum())
     return {
         "cp": cp,
@@ -126,17 +134,17 @@ def simulate_split(config, count, start, seed, label):
                 "emergency_load": sample["ce"],
                 "request_use_sum": float(old[:, 0].sum()),
                 "risk_sum": float(old[:, 1].sum()),
-                "hb_shortage_sum": float((1.0 - old[:, 2]).sum()),
+                "type_sum": float(old[:, 2].sum()),
             }
         )
         rows.append(
             pd.DataFrame(
                 {
                     "decision_day": day,
-                    "order_key": [f"axid-dc-v8-{label}-{index}-{j}" for j in range(sample["n_old"])],
+                    "order_key": [f"axid-dc-v7-{label}-{index}-{j}" for j in range(sample["n_old"])],
                     "u": old[:, 0],
                     "r": old[:, 1],
-                    "hb": old[:, 2],
+                    "s": old[:, 2],
                     "real_demand": sample["old_y"],
                     "order_label_observed": True,
                 }
@@ -153,7 +161,7 @@ def fixed_scalers():
         "n_registered": {"mean": 0.0, "std": 8.0},
         "request_use_sum": {"mean": 0.0, "std": 8.0},
         "risk_sum": {"mean": 0.0, "std": 8.0},
-        "hb_shortage_sum": {"mean": 0.0, "std": 8.0},
+        "type_sum": {"mean": 0.0, "std": 8.0},
     }
     return {"order": order, "day": day, "inventory": {"It": {"mean": 205.0, "std": 130.0}}}
 
@@ -161,7 +169,7 @@ def fixed_scalers():
 def schema(config):
     return {
         "schema_version": SCHEMA,
-        "generator_version": 9,
+        "generator_version": 8,
         "generator_name": GENERATOR,
         "order_num_cols": ORDER_NUM,
         "order_cat_cols": [],
@@ -183,8 +191,8 @@ def schema(config):
         "information_groups": {
             "day_context": ["planned_load", "emergency_load"],
             "day_basic": ["n_registered", "request_use_sum"],
-            "day_clinical": ["risk_sum", "hb_shortage_sum"],
-            "order_basic_num": ["u", "r", "hb"],
+            "day_clinical": ["risk_sum", "type_sum"],
+            "order_basic_num": ["u", "r", "s"],
             "order_basic_cat": [],
         },
         "max_orders": int(config["max_visible_orders"]),
@@ -232,7 +240,13 @@ def export_fold(folder, train_days, train_orders, test_days, test_orders, config
         {"feature_fit_end": str(train_days.decision_day.max().date()), "numeric_scalers": fixed_scalers()},
     )
     artifacts = {}
-    for name in ("daily_features.csv", "data.csv", "data_feature_schema.json", "split_manifest.json", "preprocessing_state.json"):
+    for name in (
+        "daily_features.csv",
+        "data.csv",
+        "data_feature_schema.json",
+        "split_manifest.json",
+        "preprocessing_state.json",
+    ):
         artifacts[name] = file_hash(folder / name)
     save_json(folder / "manifest.json", {"complete": True, "artifacts": artifacts})
     return folder
@@ -240,8 +254,8 @@ def export_fold(folder, train_days, train_orders, test_days, test_orders, config
 
 def generate_performance(config, output):
     config = dict(config)
-    if config.get("schema_version") not in {9, "9"} or config.get("generator_version") not in {9, "9"}:
-        raise ValueError("AXID-DC v8 reference must declare schema/generator version 9")
+    if config.get("schema_version") not in {8, "8"} or config.get("generator_version") not in {8, "8"}:
+        raise ValueError("AXID-DC v7-Final reference must declare schema/generator version 8")
     if int(config["max_visible_orders"]) != 8 or int(config["max_new_orders"]) != 2:
         raise ValueError("AXID-DC v7-Final fixes M=8 and N+<=2")
     output = Path(output).resolve()

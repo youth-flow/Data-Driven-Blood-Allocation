@@ -94,8 +94,7 @@ def validate_contract(protocol, reference):
         "v10 must disclose hybrid calibration and the kappa scale normalization",
     )
     _require(
-        calibration.get("gamma_phi_coefficients")
-        == "transparent_moment_calibration_not_full_structural_mle",
+        calibration.get("gamma_phi_coefficients") == "transparent_moment_calibration_not_full_structural_mle",
         "v10 gamma/phi coefficients must not be mislabeled as fully identified MLEs",
     )
 
@@ -104,8 +103,7 @@ def validate_contract(protocol, reference):
     for field in ("common_G", "hospital_mdcev_G", "blood_center_target_G"):
         _require(_same_number(decision[field], 280.0), "hospital and blood-center G must be the same 280")
     _require(
-        _same_number(decision["shortage_weight"], 0.9)
-        and _same_number(decision["excess_weight"], 0.1),
+        _same_number(decision["shortage_weight"], 0.9) and _same_number(decision["excess_weight"], 0.1),
         "v10 cost weights must be 0.9/0.1",
     )
     _require(decision["nonnegative_replenishment"] is True, "v10 replenishment must be nonnegative")
@@ -186,8 +184,7 @@ def validate_contract(protocol, reference):
         "v10 training budget must be batch128 x 4096 steps x one epoch",
     )
     _require(
-        int(performance["n_train"])
-        == int(performance["batch_size"]) * int(performance["optimizer_steps"]),
+        int(performance["n_train"]) == int(performance["batch_size"]) * int(performance["optimizer_steps"]),
         "v10 training days must exactly equal batch_size times optimizer_steps",
     )
     _require(
@@ -223,8 +220,7 @@ def validate_contract(protocol, reference):
     information = performance["p3_information"]
     _require(information["levels"] == LEVELS, "v10 P3 levels changed")
     _require(
-        information["day_gates"] == P3_DAY_GATES
-        and information["patient_tokens"] == P3_PATIENT_TOKENS,
+        information["day_gates"] == P3_DAY_GATES and information["patient_tokens"] == P3_PATIENT_TOKENS,
         "v10 P3 information hierarchy changed",
     )
     _require(performance["p2_ablation"]["variants"] == VARIANTS, "v10 P2 variants changed")
@@ -251,9 +247,7 @@ def validate_contract(protocol, reference):
         "v10 requires 2,000 same-day paired bootstrap resamples",
     )
     _require(
-        bootstrap["retrain_models"] is False
-        and bootstrap["rerun_dgp"] is False
-        and bootstrap["rerun_oracle"] is False,
+        bootstrap["retrain_models"] is False and bootstrap["rerun_dgp"] is False and bootstrap["rerun_oracle"] is False,
         "v10 bootstrap is array resampling only",
     )
     oracle = evaluation["conditional_oracle"]

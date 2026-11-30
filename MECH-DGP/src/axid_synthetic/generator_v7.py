@@ -1,4 +1,4 @@
-"""AXID-DC v6: two-level priority-based doctor-choice synthetic demand."""
+"""AXID-DC v7: two-level priority-based doctor-choice synthetic demand."""
 
 from pathlib import Path
 import hashlib
@@ -6,8 +6,8 @@ import json
 import numpy as np
 import pandas as pd
 
-SCHEMA = "synthetic_axid_dc_v6"
-GENERATOR = "AXID-DC v6"
+SCHEMA = "synthetic_axid_dc_v7"
+GENERATOR = "AXID-DC v7"
 ORDER_NUM = ["u", "r", "s"]
 DAY = [
     "planned_load",
@@ -34,7 +34,9 @@ def profile_probabilities(cp, ce):
             p_u = sigmoid(-0.1 + 0.45 * r + 0.2 * s)
             for u in (0.25, 0.75):
                 profiles.append((u, r, s))
-                probabilities.append(p_r**r * (1 - p_r) ** (1 - r) * p_s**s * (1 - p_s) ** (1 - s) * (p_u if u == 0.75 else 1 - p_u))
+                probabilities.append(
+                    p_r**r * (1 - p_r) ** (1 - r) * p_s**s * (1 - p_s) ** (1 - s) * (p_u if u == 0.75 else 1 - p_u)
+                )
     return np.asarray(profiles, dtype=float), np.asarray(probabilities, dtype=float)
 
 
@@ -68,16 +70,7 @@ def mechanism(A, cp, ce, inventory):
 def action_probabilities(A, cp, ce, inventory, shock):
     u, r, s = A.T
     zeta, T, omega, lam = mechanism(A, cp, ce, inventory)
-    h = (
-        -0.5
-        + 0.8 * u
-        + 0.65 * r
-        + 0.15 * s
-        + 6.0 * T
-        + 5.0 * omega * zeta
-        - lam * (1.0 - 0.65 * r)
-        + 0.35 * shock
-    )
+    h = -0.5 + 0.8 * u + 0.65 * r + 0.15 * s + 6.0 * T + 5.0 * omega * zeta - lam * (1.0 - 0.65 * r) + 0.35 * shock
     utilities = np.zeros((len(A), 7))
     for y in range(1, 7):
         utilities[:, y] = -0.7 + 0.5 * y * h - 0.105 * y * y
@@ -106,7 +99,7 @@ def day_sample(rng):
     actions = sample_actions(all_patients, cp, ce, inventory, shock, rng)
     demand = float(actions.sum() + rng.uniform(0.0, 1.0))
     if not 0.0 <= demand <= UPPER:
-        raise RuntimeError("AXID-DC v6 demand violated the hard support")
+        raise RuntimeError("AXID-DC v7 demand violated the hard support")
     known = float(actions[:n_old].sum())
     return {
         "cp": cp,
@@ -155,7 +148,7 @@ def simulate_split(config, count, start, seed, label):
             pd.DataFrame(
                 {
                     "decision_day": day,
-                    "order_key": [f"axid-dc-v6-{label}-{index}-{j}" for j in range(sample["n_old"])],
+                    "order_key": [f"axid-dc-v7-{label}-{index}-{j}" for j in range(sample["n_old"])],
                     "u": old[:, 0],
                     "r": old[:, 1],
                     "s": old[:, 2],
@@ -183,7 +176,7 @@ def fixed_scalers():
 def schema(config):
     return {
         "schema_version": SCHEMA,
-        "generator_version": 6,
+        "generator_version": 7,
         "generator_name": GENERATOR,
         "order_num_cols": ORDER_NUM,
         "order_cat_cols": [],
@@ -254,7 +247,13 @@ def export_fold(folder, train_days, train_orders, test_days, test_orders, config
         {"feature_fit_end": str(train_days.decision_day.max().date()), "numeric_scalers": fixed_scalers()},
     )
     artifacts = {}
-    for name in ("daily_features.csv", "data.csv", "data_feature_schema.json", "split_manifest.json", "preprocessing_state.json"):
+    for name in (
+        "daily_features.csv",
+        "data.csv",
+        "data_feature_schema.json",
+        "split_manifest.json",
+        "preprocessing_state.json",
+    ):
         artifacts[name] = file_hash(folder / name)
     save_json(folder / "manifest.json", {"complete": True, "artifacts": artifacts})
     return folder
@@ -262,10 +261,10 @@ def export_fold(folder, train_days, train_orders, test_days, test_orders, config
 
 def generate_performance(config, output):
     config = dict(config)
-    if config.get("schema_version") not in {6, "6"} or config.get("generator_version") not in {6, "6"}:
-        raise ValueError("AXID-DC v6 reference must declare schema/generator version 6")
+    if config.get("schema_version") not in {7, "7"} or config.get("generator_version") not in {7, "7"}:
+        raise ValueError("AXID-DC v7 reference must declare schema/generator version 7")
     if int(config["max_visible_orders"]) != 8 or int(config["max_new_orders"]) != 2:
-        raise ValueError("AXID-DC v6 fixes M=8 and N+<=2")
+        raise ValueError("AXID-DC v7 fixes M=8 and N+<=2")
     output = Path(output).resolve()
     if output.exists():
         raise ValueError("Synthetic output already exists; choose a fresh directory")

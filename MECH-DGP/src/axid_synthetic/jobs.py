@@ -19,8 +19,8 @@ def source_fingerprint(root):
         "ETO",
         "QR",
         "SAA",
-        "synthetic/src",
-        "synthetic/configs",
+        "MECH-DGP/src",
+        "MECH-DGP/configs",
         "configs",
         "scripts",
     ]

@@ -1,4 +1,4 @@
-"""AXID-v4 synthetic generator: one i.i.d. daily mechanism, no real-data reader."""
+"""AXID-v3 synthetic generator: one i.i.d. daily mechanism, no real-data reader."""
 
 from pathlib import Path
 import hashlib
@@ -6,8 +6,8 @@ import json
 import numpy as np
 import pandas as pd
 
-SCHEMA = "synthetic_axid_axid_v4"
-GENERATOR = "AXID-v4"
+SCHEMA = "synthetic_axid_axid_v3"
+GENERATOR = "AXID-v3"
 ORDER_NUM = ["u", "v", "risk", "surgery_type"]
 DAY = [
     "scheduled_load",
@@ -26,52 +26,38 @@ def sigmoid(x):
     return 1 / (1 + np.exp(-np.clip(x, -30.0, 30.0)))
 
 
-
 def mechanism_features(u, v, risk, surgery_type, c1, c2):
-    """AXID-v4 local case-mix mechanism shared by generator and Oracle."""
+    """Exact AXID-v3 H mechanism shared by the generator and the full oracle."""
     u = np.asarray(u, float)
     v = np.asarray(v, float)
     risk = np.asarray(risk, float)
     surgery_type = np.asarray(surgery_type, float)
-    high = (risk - 0.15) / 0.70
-    z = 2.0 * high - 1.0
+    z = (risk - 0.5) / 0.35
+    du = u[:, None] - u[None, :]
+    dv = v[:, None] - v[None, :]
+    kernel = np.exp(-(du**2 + dv**2) / (2.0 * 0.25**2))
+    np.fill_diagonal(kernel, 0.0)
+    peer = (kernel * z[None, :]).sum(1) / kernel.sum(1)
     match = -((u - (0.5 + 0.3 * c1)) ** 2 + (v - (0.5 + 0.3 * c2)) ** 2) / (2.0 * 0.23**2)
     match += 0.5 * (2.0 * surgery_type - 1.0) * c2
     omega = np.exp(match - match.max())
     omega /= omega.sum()
-    d2 = (u[:, None] - u[None, :]) ** 2 + (v[:, None] - v[None, :]) ** 2
-    kernel = np.exp(-d2 / (2.0 * 0.22**2) - 1.5 * (surgery_type[:, None] - surgery_type[None, :]) ** 2)
-    np.fill_diagonal(kernel, 0.0)
-    p_local = (kernel @ high) / kernel.sum(1)
-    p_other = (high.sum() - high) / (len(high) - 1)
-    local = high * np.tanh(2.0 * (p_local - p_other))
-    h_local = float(omega @ local)
-    h_ctx = 0.55 * float(omega @ z) + 0.20 * float(omega @ ((2.0 * u - 1.0) * (2.0 * surgery_type - 1.0)))
-    return z, omega, local, h_local, h_ctx
+    h = 0.55 * float((omega * z).sum()) + 0.25 * float((omega * z * peer).sum())
+    h += 0.20 * float((omega * (2.0 * u - 1.0) * (2.0 * surgery_type - 1.0)).sum())
+    return z, peer, omega, h
 
 
 def patient_parameters(u, v, risk, surgery_type, c1, c2, shock):
-    z, _, local, _, h_ctx = mechanism_features(u, v, risk, surgery_type, c1, c2)
-    length = (
-        -1.0
-        + 0.6 * u
-        + 0.4 * v
-        + 0.6 * z
-        + 0.4 * surgery_type
-        + 3.0 * h_ctx
-        + 0.3 * c1
-        + 0.2 * c2
-        + 2.2 * local
-        + 0.45 * shock
-    )
-    quantity = sigmoid(-0.4 + 0.5 * u + 0.3 * v + h_ctx + 0.9 * local)
-    return length, quantity
+    z, _, _, h = mechanism_features(u, v, risk, surgery_type, c1, c2)
+    length = -1.0 + 0.6 * u + 0.4 * v + 0.6 * z + 0.4 * surgery_type + 3.0 * h + 0.3 * c1 + 0.2 * c2
+    length = length + 0.45 * shock
+    quantity = sigmoid(-0.4 + 0.5 * u + 0.3 * v + h)
+    return length, quantity, h
 
 
-def new_parameters(h_ctx, h_local, zbar, c1, c2, shock):
-    logit_new = -0.7 + 3.5 * h_ctx + 0.5 * zbar + 0.5 * c1 + 0.2 * c2 + 3.0 * h_local
-    p_new = sigmoid(logit_new + 0.45 * shock)
-    pi_new = sigmoid(-0.1 + 1.2 * h_ctx + 0.3 * c2 + 0.15 * shock)
+def new_parameters(h, zbar, c1, c2, shock):
+    p_new = sigmoid(-0.7 + 3.5 * h + 0.5 * zbar + 0.5 * c1 + 0.2 * c2 + 0.45 * shock)
+    pi_new = sigmoid(-0.1 + 1.2 * h + 0.3 * c2 + 0.15 * shock)
     return p_new, pi_new
 
 
@@ -83,13 +69,33 @@ def day_sample(rng):
     high = rng.binomial(1, 0.5, n).astype(bool)
     risk = 0.15 + 0.70 * high
     surgery = rng.binomial(1, 0.5, n).astype(float)
-    z, _, local, h_local, h_ctx = mechanism_features(u, v, risk, surgery, c1, c2)
+    z = 2.0 * high.astype(float) - 1.0
+
+    du = u[:, None] - u[None, :]
+    dv = v[:, None] - v[None, :]
+    kernel = np.exp(-(du**2 + dv**2) / (2.0 * 0.25**2))
+    np.fill_diagonal(kernel, 0.0)
+    peer = (kernel * z[None, :]).sum(1) / kernel.sum(1)
+
+    match = -((u - (0.5 + 0.3 * c1)) ** 2 + (v - (0.5 + 0.3 * c2)) ** 2) / (2.0 * 0.23**2)
+    match += 0.5 * (2.0 * surgery - 1.0) * c2
+    omega = np.exp(match - match.max())
+    omega /= omega.sum()
+    h_align = float((omega * z).sum())
+    h_peer = float((omega * z * peer).sum())
+    h_shape = float((omega * (2.0 * u - 1.0) * (2.0 * surgery - 1.0)).sum())
+    h = 0.55 * h_align + 0.25 * h_peer + 0.20 * h_shape
+
     u_shock = float(rng.normal())
-    length, quantity_probability = patient_parameters(u, v, risk, surgery, c1, c2, u_shock)
-    issued = rng.binomial(1, sigmoid(length), n).astype(bool)
+    length = -1.0 + 0.6 * u + 0.4 * v + 0.6 * z + 0.4 * surgery + 3.0 * h + 0.3 * c1 + 0.2 * c2
+    quantity_probability = sigmoid(-0.4 + 0.5 * u + 0.3 * v + h)
+    issued = rng.binomial(1, sigmoid(length + 0.45 * u_shock), n).astype(bool)
     quantity = 0.5 * (1.0 + rng.binomial(5, quantity_probability))
     y = issued * quantity
-    p_new, pi_new = new_parameters(h_ctx, h_local, float(z.mean()), c1, c2, u_shock)
+
+    bar_z = float(z.mean())
+    p_new = sigmoid(-0.7 + 3.5 * h + 0.5 * bar_z + 0.5 * c1 + 0.2 * c2 + 0.45 * u_shock)
+    pi_new = sigmoid(-0.1 + 1.2 * h + 0.3 * c2 + 0.15 * u_shock)
     arrivals = int(rng.binomial(12, p_new))
     new_zero = 0.5 * (arrivals + rng.binomial(5 * arrivals, pi_new))
     remainder = float(rng.uniform(0.0, 0.5))
@@ -97,7 +103,7 @@ def day_sample(rng):
     known = float(y.sum())
     demand = known + demand_new
     if not 0.0 <= demand <= UPPER:
-        raise RuntimeError("AXID-v4 demand violated the hard support")
+        raise RuntimeError("AXID-v3 demand violated the hard support")
     return {
         "context": {"scheduled_load": c1, "emergency_pressure": c2},
         "n": n,
@@ -187,7 +193,7 @@ def fixed_scalers():
 def schema(config):
     return {
         "schema_version": SCHEMA,
-        "generator_version": 4,
+        "generator_version": 3,
         "generator_name": GENERATOR,
         "order_num_cols": ORDER_NUM,
         "order_cat_cols": [],
@@ -276,12 +282,12 @@ def export_fold_with_orders(folder, train_days, train_orders, test_days, test_or
 
 def generate_performance(config, output):
     config = dict(config)
-    if config.get("schema_version") not in {4, "4"}:
-        raise ValueError("AXID-v4 reference must declare schema_version 4")
-    if config.get("generator_version") not in {4, "4"}:
-        raise ValueError("AXID-v4 generator version mismatch")
+    if config.get("schema_version") not in {3, "3"}:
+        raise ValueError("AXID-v3 reference must declare schema_version 3")
+    if config.get("generator_version") not in {3, "3", 4}:
+        raise ValueError("AXID-v3 generator version mismatch")
     if int(config["max_visible_orders"]) != 8 or int(config["max_new_orders"]) != 12:
-        raise ValueError("AXID-v4 fixes M=8 and K_new=12")
+        raise ValueError("AXID-v3 fixes M=8 and K_new=12")
     output = Path(output).resolve()
     if output.exists():
         raise ValueError("Synthetic output already exists; choose a fresh directory")

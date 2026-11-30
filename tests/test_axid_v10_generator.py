@@ -73,9 +73,7 @@ def test_profiles_mapping_and_mdcev_kkt():
     gamma_batch[1, :35], phi_batch[1, :35], mask[1, :35] = gamma[:35], phi[:35], True
     caps = np.zeros_like(gamma_batch)
     caps[0], caps[1, :35] = patient_cap, patient_cap[:35]
-    batched = mdcev_demand_batch(
-        gamma_batch, phi_batch, mask, np.array([270.0, 240.0]), cap=caps
-    )
+    batched = mdcev_demand_batch(gamma_batch, phi_batch, mask, np.array([270.0, 240.0]), cap=caps)
     scalar_second = mdcev_allocate(gamma[:35], phi[:35], 240.0, cap=patient_cap[:35])[0].sum()
     np.testing.assert_allclose(batched, [doses.sum(), scalar_second], atol=2e-6)
 
@@ -83,9 +81,7 @@ def test_profiles_mapping_and_mdcev_kkt():
 def test_g280_scale_change_preserves_mdcev_allocations_and_demand():
     rng = np.random.default_rng(230)
     patients = draw_profiles(rng, 70, "old")
-    gamma, phi_new, _, _ = mechanism_parameters(
-        patients, 0.7, 0.6, 0.03, rng.gumbel(-0.12 * np.euler_gamma, 0.12, 70)
-    )
+    gamma, phi_new, _, _ = mechanism_parameters(patients, 0.7, 0.6, 0.03, rng.gumbel(-0.12 * np.euler_gamma, 0.12, 70))
     scale = 280.0 / 256.0
     old = mdcev_allocate(gamma, phi_new / scale, 300.0, target=256.0, cap=patients[:, 0])
     new = mdcev_allocate(gamma, phi_new, 300.0, target=280.0, cap=patients[:, 0])
@@ -113,7 +109,7 @@ def test_daily_and_conditional_demand_support():
 
 
 def test_compact_fold_export(tmp_path):
-    config = yaml.safe_load((ROOT / "synthetic/configs/reference_v10.yaml").read_text(encoding="utf-8"))
+    config = yaml.safe_load((ROOT / "MECH-DGP/configs/reference_v10.yaml").read_text(encoding="utf-8"))
     config.update(data_seed=123, n_train=8, n_test=4)
     output = tmp_path / "fold"
     result = generate_performance(config, output)
@@ -134,7 +130,5 @@ def test_compact_fold_export(tmp_path):
     assert len(daily["D"]) == 12 and offsets.shape == (13,)
     assert patients.shape == (int(offsets[-1]), 3) and labels.shape == (int(offsets[-1]),)
     assert all(name in daily for name in schema["psi_summary_cols"])
-    expected_hb_sum = np.array(
-        [((patients[offsets[j] : offsets[j + 1], 2] - 42.0) / 128.0).sum() for j in range(12)]
-    )
+    expected_hb_sum = np.array([((patients[offsets[j] : offsets[j + 1], 2] - 42.0) / 128.0).sum() for j in range(12)])
     np.testing.assert_allclose(daily["hb_sum"], expected_hb_sum, rtol=2e-6, atol=2e-6)

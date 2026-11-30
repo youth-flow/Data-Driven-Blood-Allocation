@@ -85,12 +85,8 @@ def _visible_only_simulator(state, n_draws, rng):
 
 def test_conditional_oracle_uses_only_observed_state_and_is_reproducible():
     state = ObservedState(np.array([[2.0, 0.8, 60.0], [4.0, 0.2, 110.0]]), 0.7, 0.4, 256.0)
-    first = conditional_oracle_quantile(
-        state, simulator=_visible_only_simulator, n_draws=256, batch_size=64, seed=91
-    )
-    second = conditional_oracle_quantile(
-        state, simulator=_visible_only_simulator, n_draws=256, batch_size=64, seed=91
-    )
+    first = conditional_oracle_quantile(state, simulator=_visible_only_simulator, n_draws=256, batch_size=64, seed=91)
+    second = conditional_oracle_quantile(state, simulator=_visible_only_simulator, n_draws=256, batch_size=64, seed=91)
     assert first == second
     assert 6.0 < first.quantile < 9.0
     assert len(first.block_quantiles) == 4

@@ -20,6 +20,7 @@ MODEL_DIRS = (
     "Flat-ETO",
     "Set-ETO",
     "synthetic",
+    "MECH-DGP",
     "Historical-Receipt",
     "SAA/SAA",
     "SAA/wSAA",
@@ -34,12 +35,18 @@ MODEL_DIRS = (
 ROOT_FILES |= {"ETO/README.md", "SAA/README.md", "QR/README.md"}
 PREFIXES += tuple(f"{model}/{part}/" for model in MODEL_DIRS for part in ("src", "tests", "configs", "scripts"))
 ROOT_FILES |= {f"{model}/README.md" for model in MODEL_DIRS}
-ROOT_FILES |= {"data/数据预处理.py", ".githooks/pre-commit", ".githooks/pre-push"}
+ROOT_FILES |= {
+    "data/数据预处理.py",  # Historical path retained for full-history auditing.
+    "Data/数据预处理.py",
+    ".githooks/pre-commit",
+    ".githooks/pre-push",
+}
 SCRIPTS = {
     "scripts/benchmark_v10_runtime.py",
     "scripts/calibrate_v10_intercept.py",
     "scripts/check_git_privacy.py",
     "scripts/run_experiments.py",
+    "scripts/run_mech_dgp.py",
     "scripts/run_synthetic_experiments.py",
     "scripts/run_v10_experiment.py",
 }
@@ -116,23 +123,14 @@ def audited_v10_result(path):
         return parts[1] in V10_RESULT_STAGE_FILES
     if len(parts) == 3 and parts[0] == "jobs" and parts[1] in V10_RESULT_JOBS:
         return parts[2] == "complete.json"
-    if (
-        len(parts) == 4
-        and parts[0] == "jobs"
-        and parts[1] in V10_RESULT_JOBS
-        and parts[2] == "attempt_0000"
-    ):
+    if len(parts) == 4 and parts[0] == "jobs" and parts[1] in V10_RESULT_JOBS and parts[2] == "attempt_0000":
         return parts[3] in V10_RESULT_ATTEMPT_FILES
     return False
 
 
 def audited_binary(path):
-    return (
-        path in V10_RELEASE_PDFS
-        or (
-            audited_v10_result(path)
-            and PurePosixPath(path).suffix.lower() in {".npy", ".npz"}
-        )
+    return path in V10_RELEASE_PDFS or (
+        audited_v10_result(path) and PurePosixPath(path).suffix.lower() in {".npy", ".npz"}
     )
 
 

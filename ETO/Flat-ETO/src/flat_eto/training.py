@@ -111,9 +111,7 @@ def _predict(model, forest, train_leaves, residual, features, data, config):
         )
         cdf = NewDemandCDF(residual, weights[row_index])
         step = float(data.schema.get("demand_grid_step", 0.5))
-        values.append(
-            [flat_quantile(probabilities, cdf, tau, upper, step=step) for tau in config["taus"]]
-        )
+        values.append([flat_quantile(probabilities, cdf, tau, upper, step=step) for tau in config["taus"]])
     return np.asarray(values)
 
 

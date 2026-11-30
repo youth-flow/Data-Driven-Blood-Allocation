@@ -1,4 +1,4 @@
-"""AXID-DC v7-Final: two-level priority-based doctor-choice synthetic demand."""
+"""AXID-DC v6: two-level priority-based doctor-choice synthetic demand."""
 
 from pathlib import Path
 import hashlib
@@ -6,8 +6,8 @@ import json
 import numpy as np
 import pandas as pd
 
-SCHEMA = "synthetic_axid_dc_v7_final"
-GENERATOR = "AXID-DC v7-Final-Final"
+SCHEMA = "synthetic_axid_dc_v6"
+GENERATOR = "AXID-DC v6"
 ORDER_NUM = ["u", "r", "s"]
 DAY = [
     "planned_load",
@@ -24,45 +24,53 @@ def sigmoid(x):
     return 1 / (1 + np.exp(-np.clip(x, -30.0, 30.0)))
 
 
+def profile_probabilities(cp, ce):
+    """Eight patient profiles and their probabilities conditional on (cp, ce)."""
+    p_r = sigmoid(-0.25 + 0.2 * ce)
+    p_s = sigmoid(-0.15 + 0.6 * ce - 0.35 * cp)
+    profiles, probabilities = [], []
+    for r in (0, 1):
+        for s in (0, 1):
+            p_u = sigmoid(-0.1 + 0.45 * r + 0.2 * s)
+            for u in (0.25, 0.75):
+                profiles.append((u, r, s))
+                probabilities.append(
+                    p_r**r * (1 - p_r) ** (1 - r) * p_s**s * (1 - p_s) ** (1 - s) * (p_u if u == 0.75 else 1 - p_u)
+                )
+    return np.asarray(profiles, dtype=float), np.asarray(probabilities, dtype=float)
+
+
 def draw_profiles(rng, cp, ce, count):
     if count == 0:
         return np.empty((0, 3), dtype=float)
-    u = rng.beta(2.0, 2.0, count)
-    r = rng.beta(2.0, 3.0, count)
-    s = rng.binomial(1, sigmoid(-0.15 + 0.6 * ce - 0.35 * cp), count)
+    p_r = sigmoid(-0.25 + 0.2 * ce)
+    p_s = sigmoid(-0.15 + 0.6 * ce - 0.35 * cp)
+    r = rng.binomial(1, p_r, count)
+    s = rng.binomial(1, p_s, count)
+    p_u = sigmoid(-0.1 + 0.45 * r + 0.2 * s)
+    u = 0.25 + 0.5 * rng.binomial(1, p_u, count)
     return np.column_stack([u, r, s]).astype(float)
 
 
-def mechanism(A, b, cp, ce, inventory):
+def mechanism(A, cp, ce, inventory):
     u, r, s = A.T
-    zeta = 2.0 * r + u + 0.5 * s + 0.5 * (1.0 - b)
+    zeta = 2.0 * r + u + 0.5 * s
     diff = zeta[None, :] - zeta[:, None]
     crowding = (np.maximum(diff, 0.0) * u[None, :]).sum(1) / 10.0
     scarcity = sigmoid((270.0 - inventory) / 12.0)
     T = -scarcity * crowding
     d = (1.0 - s) * cp + s * ce
-    m = 0.5 + 0.3 * cp
-    match = -((u - m) ** 2) / (2.0 * 0.18**2) + 1.5 * d + 0.3 * u
-    omega = np.exp(match - match.max())
+    logits = 2.4 * d + 0.3 * u
+    omega = np.exp(logits - logits.max())
     omega /= omega.sum()
     lam = 0.25 + 0.65 * scarcity
     return zeta, T, omega, lam
 
 
-def action_probabilities(A, b, cp, ce, inventory, shock):
+def action_probabilities(A, cp, ce, inventory, shock):
     u, r, s = A.T
-    zeta, T, omega, lam = mechanism(A, b, cp, ce, inventory)
-    h = (
-        -0.5
-        + 0.8 * u
-        + 0.65 * r
-        + 0.15 * s
-        + 0.4 * (1.0 - b)
-        + 6.0 * T
-        + 5.0 * omega * r
-        - lam * (1.0 - 0.65 * r)
-        + 0.35 * shock
-    )
+    zeta, T, omega, lam = mechanism(A, cp, ce, inventory)
+    h = -0.5 + 0.8 * u + 0.65 * r + 0.15 * s + 6.0 * T + 5.0 * omega * zeta - lam * (1.0 - 0.65 * r) + 0.35 * shock
     utilities = np.zeros((len(A), 7))
     for y in range(1, 7):
         utilities[:, y] = -0.7 + 0.5 * y * h - 0.105 * y * y
@@ -72,8 +80,8 @@ def action_probabilities(A, b, cp, ce, inventory, shock):
     return probabilities
 
 
-def sample_actions(A, b, cp, ce, inventory, shock, rng):
-    probabilities = action_probabilities(A, b, cp, ce, inventory, shock)
+def sample_actions(A, cp, ce, inventory, shock, rng):
+    probabilities = action_probabilities(A, cp, ce, inventory, shock)
     cumulative = np.cumsum(probabilities, axis=1)
     draws = rng.random(len(A))
     return (draws[:, None] > cumulative).sum(1).astype(int)
@@ -87,12 +95,11 @@ def day_sample(rng):
     old = draw_profiles(rng, cp, ce, n_old)
     new = draw_profiles(rng, cp, ce, n_new)
     all_patients = np.vstack([old, new])
-    b = np.concatenate([np.zeros(n_old), np.ones(n_new)])
     shock = float(rng.normal())
-    actions = sample_actions(all_patients, b, cp, ce, inventory, shock, rng)
+    actions = sample_actions(all_patients, cp, ce, inventory, shock, rng)
     demand = float(actions.sum() + rng.uniform(0.0, 1.0))
     if not 0.0 <= demand <= UPPER:
-        raise RuntimeError("AXID-DC v7-Final-Final demand violated the hard support")
+        raise RuntimeError("AXID-DC v6 demand violated the hard support")
     known = float(actions[:n_old].sum())
     return {
         "cp": cp,
@@ -141,7 +148,7 @@ def simulate_split(config, count, start, seed, label):
             pd.DataFrame(
                 {
                     "decision_day": day,
-                    "order_key": [f"axid-dc-v7-{label}-{index}-{j}" for j in range(sample["n_old"])],
+                    "order_key": [f"axid-dc-v6-{label}-{index}-{j}" for j in range(sample["n_old"])],
                     "u": old[:, 0],
                     "r": old[:, 1],
                     "s": old[:, 2],
@@ -169,7 +176,7 @@ def fixed_scalers():
 def schema(config):
     return {
         "schema_version": SCHEMA,
-        "generator_version": 8,
+        "generator_version": 6,
         "generator_name": GENERATOR,
         "order_num_cols": ORDER_NUM,
         "order_cat_cols": [],
@@ -240,7 +247,13 @@ def export_fold(folder, train_days, train_orders, test_days, test_orders, config
         {"feature_fit_end": str(train_days.decision_day.max().date()), "numeric_scalers": fixed_scalers()},
     )
     artifacts = {}
-    for name in ("daily_features.csv", "data.csv", "data_feature_schema.json", "split_manifest.json", "preprocessing_state.json"):
+    for name in (
+        "daily_features.csv",
+        "data.csv",
+        "data_feature_schema.json",
+        "split_manifest.json",
+        "preprocessing_state.json",
+    ):
         artifacts[name] = file_hash(folder / name)
     save_json(folder / "manifest.json", {"complete": True, "artifacts": artifacts})
     return folder
@@ -248,10 +261,10 @@ def export_fold(folder, train_days, train_orders, test_days, test_orders, config
 
 def generate_performance(config, output):
     config = dict(config)
-    if config.get("schema_version") not in {8, "8"} or config.get("generator_version") not in {8, "8"}:
-        raise ValueError("AXID-DC v7-Final reference must declare schema/generator version 8")
+    if config.get("schema_version") not in {6, "6"} or config.get("generator_version") not in {6, "6"}:
+        raise ValueError("AXID-DC v6 reference must declare schema/generator version 6")
     if int(config["max_visible_orders"]) != 8 or int(config["max_new_orders"]) != 2:
-        raise ValueError("AXID-DC v7-Final fixes M=8 and N+<=2")
+        raise ValueError("AXID-DC v6 fixes M=8 and N+<=2")
     output = Path(output).resolve()
     if output.exists():
         raise ValueError("Synthetic output already exists; choose a fresh directory")

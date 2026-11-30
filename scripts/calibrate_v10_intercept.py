@@ -15,7 +15,7 @@ import numpy as np
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "synthetic/src"))
+sys.path.insert(0, str(ROOT / "MECH-DGP/src"))
 
 import axid_synthetic.generator_v10 as dgp  # noqa: E402
 

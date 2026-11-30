@@ -31,10 +31,7 @@ def _fit_module(module, x, y, config, seed):
         generator = torch.Generator().manual_seed(seed + epoch)
         if max_steps is None:
             permutation = torch.randperm(len(target), generator=generator)
-            indices = (
-                permutation[start : start + batch_size]
-                for start in range(0, len(target), batch_size)
-            )
+            indices = (permutation[start : start + batch_size] for start in range(0, len(target), batch_size))
         elif len(target) <= 2_000_000:
             permutation = torch.randperm(len(target), generator=generator)
             indices = (
@@ -47,9 +44,7 @@ def _fit_module(module, x, y, config, seed):
                 raise RuntimeError("Flat fixed-step sample exceeds the available unique records")
             selection = np.random.default_rng(seed + epoch).choice(len(target), size=needed, replace=False)
             permutation = torch.from_numpy(selection.astype(np.int64, copy=False))
-            indices = (
-                permutation[start : start + batch_size] for start in range(0, needed, batch_size)
-            )
+            indices = (permutation[start : start + batch_size] for start in range(0, needed, batch_size))
         for index in indices:
             optimizer.zero_grad(set_to_none=True)
             loss = loss_function(
@@ -137,9 +132,7 @@ def fit_predict(data, config, recipe=None):
     residual_x = data.context(training).astype(np.float32)
     residual_y = _residual_target(data, training)
     settings = config["flat"]
-    model = FlatMSE(settings["patient_hidden"], settings["residual_hidden"], settings["dropout"]).to(
-        device_for(config)
-    )
+    model = FlatMSE(settings["patient_hidden"], settings["residual_hidden"], settings["dropout"]).to(device_for(config))
     _fit_module(model.patient, patient_x, patient_y, config, config["seed"] + 1)
     _fit_module(model.residual, residual_x, residual_y, config, config["seed"] + 2)
     prediction = _predict(model, data, config)

@@ -12,7 +12,7 @@ targets:
 - 300
 - 320
 - 340
-data_root: ../data/processed
+data_root: ../Data/processed
 output_root: ../outputs
 model_configs:
   DAT: ../DAT/configs/main.yaml

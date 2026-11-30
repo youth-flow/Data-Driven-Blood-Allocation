@@ -69,8 +69,20 @@ U_PROBABILITIES /= U_PROBABILITIES.sum()
 RISK_VALUES = np.arange(14, dtype=float) / 13.0
 RISK_PROBABILITIES = np.array(
     [
-        0.295695, 0.191127, 0.149705, 0.127568, 0.012982, 0.008630, 0.065153,
-        0.052734, 0.057030, 0.018291, 0.010168, 0.008217, 0.002007, 0.000694,
+        0.295695,
+        0.191127,
+        0.149705,
+        0.127568,
+        0.012982,
+        0.008630,
+        0.065153,
+        0.052734,
+        0.057030,
+        0.018291,
+        0.010168,
+        0.008217,
+        0.002007,
+        0.000694,
     ],
     dtype=float,
 )
@@ -101,9 +113,7 @@ def _tn_cdf(value, mean, sd, lower, upper):
 
 
 def _tn_ppf(probability, mean, sd, lower, upper):
-    return truncnorm.ppf(
-        _unit(probability), (lower - mean) / sd, (upper - mean) / sd, loc=mean, scale=sd
-    )
+    return truncnorm.ppf(_unit(probability), (lower - mean) / sd, (upper - mean) / sd, loc=mean, scale=sd)
 
 
 def inventory_cdf(value):
@@ -206,12 +216,7 @@ def mdcev_allocate(gamma, phi, inventory, target=TARGET_INVENTORY, cap=DOSE_CAP,
     cap = np.broadcast_to(np.asarray(cap, dtype=float), gamma.shape)
     if gamma.shape != phi.shape or gamma.ndim != 1 or not len(gamma):
         raise ValueError("gamma and phi must be matching nonempty vectors")
-    if (
-        (gamma <= 0).any()
-        or (phi <= 0).any()
-        or (cap < 0).any()
-        or not INVENTORY_LOWER < inventory <= INVENTORY_UPPER
-    ):
+    if (gamma <= 0).any() or (phi <= 0).any() or (cap < 0).any() or not INVENTORY_LOWER < inventory <= INVENTORY_UPPER:
         raise ValueError("invalid positive MDCEV inputs")
 
     def dose(multiplier):
@@ -368,9 +373,7 @@ def mdcev_allocate_batch(gamma, phi, valid, inventory, target=TARGET_INVENTORY, 
 
 def mdcev_demand_batch(gamma, phi, valid, inventory, target=TARGET_INVENTORY, cap=DOSE_CAP, iterations=48):
     """Return total issue demand from the vectorised KKT allocation."""
-    doses, _, _ = mdcev_allocate_batch(
-        gamma, phi, valid, inventory, target=target, cap=cap, iterations=iterations
-    )
+    doses, _, _ = mdcev_allocate_batch(gamma, phi, valid, inventory, target=target, cap=cap, iterations=iterations)
     return doses.sum(axis=1)
 
 
@@ -395,15 +398,19 @@ def _conditional_demand_batch(old_patients, cp, ce, inventory, counts, rng):
     eta = rng.normal(0.0, 0.08, size=(draws, 1))
     epsilon = rng.gumbel(-0.12 * np.euler_gamma, 0.12, size=(draws, width))
     log_phi = (
-        LOG_PHI_INTERCEPT + 0.15 * ell + 1.20 * risk + 0.45 * deficit
-        + 0.40 * float(cp) * ell + 0.60 * float(ce) * risk + eta + epsilon
+        LOG_PHI_INTERCEPT
+        + 0.15 * ell
+        + 1.20 * risk
+        + 0.45 * deficit
+        + 0.40 * float(cp) * ell
+        + 0.60 * float(ce) * risk
+        + eta
+        + epsilon
     )
     return mdcev_demand_batch(gamma, np.exp(log_phi), valid, inventory, cap=application)
 
 
-def simulate_conditional_demand(
-    old_patients, cp, ce, inventory, n_draws, rng, observed_n_old=None, batch_size=4096
-):
+def simulate_conditional_demand(old_patients, cp, ce, inventory, n_draws, rng, observed_n_old=None, batch_size=4096):
     """Draw from D | A-,cp,ce,I using vectorised conditional-MC batches."""
     old_patients = np.asarray(old_patients, dtype=float)
     if old_patients.ndim != 2 or old_patients.shape[1] != 3:
@@ -418,9 +425,7 @@ def simulate_conditional_demand(
     demand = np.empty(n_draws)
     for start in range(0, n_draws, batch_size):
         stop = min(start + batch_size, n_draws)
-        demand[start:stop] = _conditional_demand_batch(
-            old_patients, cp, ce, inventory, counts[start:stop], rng
-        )
+        demand[start:stop] = _conditional_demand_batch(old_patients, cp, ce, inventory, counts[start:stop], rng)
     return demand
 
 
@@ -487,8 +492,20 @@ def schema(config):
         "inventory_feature": "It",
         "inventory_position": 2,
         "excluded_from_model_inputs": [
-            "D", "D_new", "known_recent_D", "real_demand", "A_plus", "eta", "epsilon",
-            "gamma", "phi", "lambda", "Y", "R", "q", *PSI_COLUMNS,
+            "D",
+            "D_new",
+            "known_recent_D",
+            "real_demand",
+            "A_plus",
+            "eta",
+            "epsilon",
+            "gamma",
+            "phi",
+            "lambda",
+            "Y",
+            "R",
+            "q",
+            *PSI_COLUMNS,
         ],
         "information_groups": {
             "day_context": ["planned_load", "emergency_load"],
@@ -522,8 +539,16 @@ def _save_json(path, value):
 
 def _empty_daily(total):
     float_fields = [
-        "D", "D_new", "known_recent_D", "It", "planned_load", "emergency_load",
-        "request_use_sum", "risk_sum", "hb_sum", *PSI_COLUMNS,
+        "D",
+        "D_new",
+        "known_recent_D",
+        "It",
+        "planned_load",
+        "emergency_load",
+        "request_use_sum",
+        "risk_sum",
+        "hb_sum",
+        *PSI_COLUMNS,
     ]
     daily = {name: np.empty(total, dtype=np.float32) for name in float_fields}
     daily.update(
@@ -582,12 +607,16 @@ def _generate_chunk(rng, start, stop, contexts, offsets, patients_out, labels_ou
     eta = rng.normal(0.0, 0.08, size=(rows, 1))
     epsilon = rng.gumbel(-0.12 * np.euler_gamma, 0.12, size=(rows, width))
     log_phi = (
-        LOG_PHI_INTERCEPT + 0.15 * ell + 1.20 * risk + 0.45 * deficit
-        + 0.40 * cp[:, None] * ell + 0.60 * ce[:, None] * risk + eta + epsilon
+        LOG_PHI_INTERCEPT
+        + 0.15 * ell
+        + 1.20 * risk
+        + 0.45 * deficit
+        + 0.40 * cp[:, None] * ell
+        + 0.60 * ce[:, None] * risk
+        + eta
+        + epsilon
     )
-    doses, _, _ = mdcev_allocate_batch(
-        gamma, np.exp(log_phi), valid, inventory, cap=application
-    )
+    doses, _, _ = mdcev_allocate_batch(gamma, np.exp(log_phi), valid, inventory, cap=application)
 
     left, right = int(offsets[start]), int(offsets[stop])
     patients_out[left:right] = profiles[old_valid].astype(np.float32)
@@ -597,9 +626,7 @@ def _generate_chunk(rng, start, stop, contexts, offsets, patients_out, labels_ou
     normalized = np.stack([application / 10.0, risk, (hb - HB_LOWER) / 128.0], axis=-1)
     old_float = old_valid.astype(float)
     old_count = n_old.astype(float)
-    cross = (
-        normalized[:, :, (0, 0, 1)] * normalized[:, :, (1, 2, 2)]
-    )
+    cross = normalized[:, :, (0, 0, 1)] * normalized[:, :, (1, 2, 2)]
     cross_mean = (cross * old_float[:, :, None]).sum(axis=1) / old_count[:, None]
     minima = np.where(old_valid[:, :, None], normalized, np.inf).min(axis=1)
     maxima = np.where(old_valid[:, :, None], normalized, -np.inf).max(axis=1)
@@ -633,9 +660,10 @@ def generate_performance(config, output):
         raise ValueError("v10 count supports are fixed at 138 and 73")
     if float(config.get("target_inventory", TARGET_INVENTORY)) != TARGET_INVENTORY:
         raise ValueError("v10 uses the single common G=280")
-    if float(config.get("gamma_scale", GAMMA_SCALE)) != GAMMA_SCALE or float(
-        config.get("log_phi_intercept", LOG_PHI_INTERCEPT)
-    ) != LOG_PHI_INTERCEPT:
+    if (
+        float(config.get("gamma_scale", GAMMA_SCALE)) != GAMMA_SCALE
+        or float(config.get("log_phi_intercept", LOG_PHI_INTERCEPT)) != LOG_PHI_INTERCEPT
+    ):
         raise ValueError("v10 gamma scale and log-phi intercept are frozen by aggregate moment calibration")
     output = Path(output).resolve()
     if output.exists():
@@ -648,8 +676,7 @@ def generate_performance(config, output):
         test_rng = np.random.default_rng(int(config["test_seed"]))
     else:
         train_rng, test_rng = [
-            np.random.default_rng(seed)
-            for seed in np.random.SeedSequence([int(config["data_seed"]), 1010]).spawn(2)
+            np.random.default_rng(seed) for seed in np.random.SeedSequence([int(config["data_seed"]), 1010]).spawn(2)
         ]
     train_context = draw_daily_context(train_rng, n_train)
     test_context = draw_daily_context(test_rng, n_test)
@@ -681,10 +708,14 @@ def generate_performance(config, output):
     _save_json(output / "data_feature_schema.json", schema(config))
     _save_json(output / "generation.yaml", config)
     split_manifest = {
-        "train_start": 0, "train_end": n_train - 1,
-        "test_start": n_train + 30, "test_end": n_train + 30 + n_test - 1,
-        "evaluation_role": "test", "evaluation_is_retrospective": False,
-        "train_days": n_train, "test_days": n_test,
+        "train_start": 0,
+        "train_end": n_train - 1,
+        "test_start": n_train + 30,
+        "test_end": n_train + 30 + n_test - 1,
+        "evaluation_role": "test",
+        "evaluation_is_retrospective": False,
+        "train_days": n_train,
+        "test_days": n_test,
     }
     _save_json(output / "split_manifest.json", split_manifest)
     _save_json(
@@ -695,16 +726,26 @@ def generate_performance(config, output):
         _write_compat_csv(output, daily, patients, labels, offsets)
     artifacts = {}
     for name in (
-        "daily.npz", "patients.npy", "patient_labels.npy", "patient_offsets.npy",
-        "data_feature_schema.json", "generation.yaml", "split_manifest.json", "preprocessing_state.json",
+        "daily.npz",
+        "patients.npy",
+        "patient_labels.npy",
+        "patient_offsets.npy",
+        "data_feature_schema.json",
+        "generation.yaml",
+        "split_manifest.json",
+        "preprocessing_state.json",
     ):
         artifacts[name] = _file_hash(output / name)
     if bool(config.get("export_csv", False)):
         artifacts.update({name: _file_hash(output / name) for name in ("daily_features.csv", "data.csv")})
     _save_json(output / "manifest.json", {"complete": True, "artifacts": artifacts})
     return {
-        "schema_version": SCHEMA, "train_days": n_train, "test_days": n_test,
-        "train_orders": int(offsets[n_train]), "test_orders": int(offsets[-1] - offsets[n_train]),
-        "demand_upper": DEMAND_UPPER, "target_inventory": TARGET_INVENTORY,
+        "schema_version": SCHEMA,
+        "train_days": n_train,
+        "test_days": n_test,
+        "train_orders": int(offsets[n_train]),
+        "test_orders": int(offsets[-1] - offsets[n_train]),
+        "demand_upper": DEMAND_UPPER,
+        "target_inventory": TARGET_INVENTORY,
         "compact_format": "axid_v10_csr_v1",
     }

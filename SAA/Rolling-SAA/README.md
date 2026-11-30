@@ -4,7 +4,7 @@
 窗口按自然日定义。当天决策只用之前需求，之后才更新历史；同星期几版本要求窗口至少 91 天。窗口无可用样本时回退到全部已观测历史，绝不读取未来需求。
 
 ```powershell
-python SAA/Rolling-SAA/scripts/run_experiment.py --data-root synthetic/generated/reference --fold validation --name rolling-saa_check --smoke
+python SAA/Rolling-SAA/scripts/run_experiment.py --data-root MECH-DGP/generated/reference --fold validation --name rolling-saa_check --smoke
 ```
 
 正式运行去掉 `--smoke`；测试时指定 `--fold test --recipe-dir outputs/<development-run>`。

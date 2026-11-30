@@ -40,9 +40,15 @@ class PsiFeatures:
     ]
 
     def fit(self, data):
-        self.version = int(data.schema.get("generator_version", 4))
+        self.version = (
+            11
+            if data.schema.get("schema_version") == "synthetic_mech_dgp_v1"
+            else int(data.schema.get("generator_version", 4))
+        )
         self.columns = (
-            self.V8_COLUMNS
+            []
+            if self.version == 11
+            else self.V8_COLUMNS
             if self.version in {9, 10}
             else self.V6_COLUMNS
             if self.version in {6, 7, 8}
@@ -51,6 +57,9 @@ class PsiFeatures:
         return self
 
     def _daily_summary(self, data, daily):
+        if self.version == 11:
+            # MECH-DGP already carries the authorized A- summaries in X_t.
+            return np.empty((len(daily), 0), dtype=float)
         cached = [f"psi_{name}" for name in self.V8_COLUMNS]
         if self.version == 10 and all(name in daily.columns for name in cached):
             return daily[cached].to_numpy(float)
@@ -131,7 +140,9 @@ class PsiFeatures:
         )
         psi = self.transform(data, unique_days)
         lookup = {day: value for day, value in zip(unique_days.decision_day.to_numpy(), psi)}
-        psi_rows = np.row_stack([lookup[day] for day in orders.decision_day.to_numpy()])
+        psi_rows = np.vstack([lookup[day] for day in orders.decision_day.to_numpy()])
+        if self.version == 11:
+            return np.column_stack([data.order_scaler.transform(orders), psi_rows])
         if self.version in {9, 10}:
             if self.version == 10:
                 patient = np.column_stack(

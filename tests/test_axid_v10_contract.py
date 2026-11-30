@@ -13,10 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load():
-    protocol = yaml.safe_load(
-        (ROOT / "synthetic/configs/confirmed_protocol_v10.yaml").read_text(encoding="utf-8")
-    )
-    reference = yaml.safe_load((ROOT / "synthetic/configs/reference_v10.yaml").read_text(encoding="utf-8"))
+    protocol = yaml.safe_load((ROOT / "MECH-DGP/configs/confirmed_protocol_v10.yaml").read_text(encoding="utf-8"))
+    reference = yaml.safe_load((ROOT / "MECH-DGP/configs/reference_v10.yaml").read_text(encoding="utf-8"))
     return protocol, reference
 
 

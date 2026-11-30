@@ -3,7 +3,7 @@ seed: 42
 taus: [0.9]
 targets: [260, 280, 300, 320, 340]
 method: Rolling-SAA
-data_root: ../../../data/processed
+data_root: ../../../Data/processed
 output_root: ../../../outputs
 training:
   epochs: 0

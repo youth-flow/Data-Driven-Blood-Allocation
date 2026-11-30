@@ -1,0 +1,60 @@
+name: MDCEV-Based Empirically Calibrated Hierarchical DGP
+short_name: MECH-DGP
+schema_version: synthetic_mech_dgp_v1
+
+calibration:
+  train_start: 2013-01-18
+  train_end: 2019-12-28
+  held_out_test_year: 2020
+  patient_dimension: 17
+  operational_day_dimension: 24
+  day_dimension_with_inventory: 25
+  real_rows_serialized: false
+
+hierarchy:
+  - year_free_calendar
+  - calendar_conditional_lag_state
+  - calendar_and_lag_conditional_patient_counts
+  - patient_profiles_and_clinical_features
+  - visible_patient_summaries
+  - bounded_mdcev_allocation
+
+lag_state:
+  dimension: 8
+  marginal: training_empirical_cdf
+  latent_calendar_model: multivariate_ols
+  covariance_shrinkage: 0.95_residual_covariance_plus_0.05_residual_diagonal
+
+patient_counts:
+  family: conditional_negative_binomial
+  delta_split: pooled_multinomial_mle
+  support: training_max_top_code
+
+patient_features:
+  age: empirical_integer_pmf
+  alt: truncated_lognormal_mle
+  hb_hct: two_mixture_marginals_with_gaussian_copula
+  requests: conditional_structural_state_plus_empirical_discrete_pmf
+  profiles: categorical_latent_gaussian_with_0.95_correlation_shrinkage
+  patient_features_independent_of_delta: true
+
+mdcev:
+  target_G: 280.0
+  patient_bound: 20.0
+  gumbel_location: minus_euler_constant
+  gumbel_scale: 1.0
+  extra_day_shock: false
+  inventory_enters_phi: false
+  candidate_interaction_ranks: [0, 1, 2]
+  rank_selection: daily_sample_BIC
+  effective_parameter_counts: [60, 100, 138]
+  estimator: closed_form_bounded_mdcev_maximum_likelihood
+
+generation:
+  iid_day_scenarios: true
+  independent_train_test_seeds: true
+  chunk_days: 2048
+  streamed_csr_output: true
+  patient_tokens: visible_A_minus_only
+  daily_target: full_A_minus_union_A_plus_demand
+  conditional_oracle_simulator: true

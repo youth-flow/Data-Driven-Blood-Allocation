@@ -38,6 +38,7 @@ class FoldData:
             "synthetic_axid_dc_v7_final",
             "synthetic_axid_dc_v8",
             "synthetic_axid_dc_v10",
+            "synthetic_mech_dgp_v1",
         }:
             raise ValueError("Unsupported data contract")
         manifest = read_json(self.directory / "manifest.json")
@@ -53,10 +54,24 @@ class FoldData:
         # Real-derived folds retain the historical layout with inventory appended last.
         self.inventory_position = (
             2
-            if self.schema.get("schema_version") in {"synthetic_axid_v2", "synthetic_axid_v3", "synthetic_axid_axid_v3", "synthetic_axid_axid_v4", "synthetic_axid_dc_v6", "synthetic_axid_dc_v7", "synthetic_axid_dc_v7_final", "synthetic_axid_dc_v8", "synthetic_axid_dc_v10"}
+            if self.schema.get("schema_version")
+            in {
+                "synthetic_axid_v2",
+                "synthetic_axid_v3",
+                "synthetic_axid_axid_v3",
+                "synthetic_axid_axid_v4",
+                "synthetic_axid_dc_v6",
+                "synthetic_axid_dc_v7",
+                "synthetic_axid_dc_v7_final",
+                "synthetic_axid_dc_v8",
+                "synthetic_axid_dc_v10",
+            }
             else "end"
         )
-        if self.state["feature_fit_end"] != self.split["train_end"]:
+        if (
+            self.schema.get("schema_version") != "synthetic_mech_dgp_v1"
+            and self.state["feature_fit_end"] != self.split["train_end"]
+        ):
             raise ValueError("Feature fitting and training boundary mismatch")
         self.eval_role = self.split["evaluation_role"]
         self.order_num_cols = self.schema["order_num_cols"]
@@ -78,7 +93,7 @@ class FoldData:
             raise ValueError("Diagnostic or outcome fields cannot be model inputs")
         integer_days = bool(self.schema.get("integer_decision_day", False))
         self.compact_format = self.schema.get("compact_format")
-        if self.compact_format == "axid_v10_csr_v1":
+        if self.compact_format in {"axid_v10_csr_v1", "mech_dgp_csr_v1"}:
             files = self.schema.get("compact_files", {})
             self._compact_paths = {
                 "daily": self.directory / files.get("daily", "daily.npz"),
@@ -121,7 +136,7 @@ class FoldData:
                 self.directory / "daily_features.csv",
                 parse_dates=["decision_day", "target_day", "snapshot_day", "information_cutoff"],
             )
-        if self.compact_format != "axid_v10_csr_v1":
+        if self.compact_format not in {"axid_v10_csr_v1", "mech_dgp_csr_v1"}:
             columns = list(
                 dict.fromkeys(
                     [
@@ -166,10 +181,7 @@ class FoldData:
             {}
             if training is None
             else {
-                c: {
-                    value: i + 1
-                    for i, value in enumerate(sorted(training[c].fillna("missing").astype(str).unique()))
-                }
+                c: {value: i + 1 for i, value in enumerate(sorted(training[c].fillna("missing").astype(str).unique()))}
                 for c in self.order_cat_cols
             }
         )
@@ -200,7 +212,7 @@ class FoldData:
 
     def patient_arrays(self, split):
         """Return visible-patient arrays, labels, split-local CSR offsets, and day ids."""
-        if self.compact_format != "axid_v10_csr_v1":
+        if self.compact_format not in {"axid_v10_csr_v1", "mech_dgp_csr_v1"}:
             frame = self.order_split(split)
             daily = self.daily_split(split)
             groups = frame.groupby("decision_day", sort=False).size().reindex(daily.decision_day, fill_value=0)
@@ -221,7 +233,9 @@ class FoldData:
             offsets = np.asarray(self._compact_offsets[indices[0] : indices[-1] + 2] - left, dtype=np.int64)
         elif len(indices):
             pieces = [self._compact_patients[self._compact_offsets[i] : self._compact_offsets[i + 1]] for i in indices]
-            label_pieces = [self._compact_labels[self._compact_offsets[i] : self._compact_offsets[i + 1]] for i in indices]
+            label_pieces = [
+                self._compact_labels[self._compact_offsets[i] : self._compact_offsets[i + 1]] for i in indices
+            ]
             patients = np.concatenate(pieces)
             labels = np.concatenate(label_pieces)
             offsets = np.concatenate([[0], np.cumsum([len(piece) for piece in pieces])]).astype(np.int64)
@@ -274,7 +288,7 @@ class FoldData:
             "evaluation_days": len(self.daily_split("eval")),
             "order_numeric_dim": len(self.order_num_cols),
             "order_categorical_dim": len(self.order_cat_cols),
-            "day_feature_dim": len(self.day_cols),
+            "day_feature_dim": len(self.day_cols) + 1,
             "empty_set_days": int(self.daily.n_orders.eq(0).sum()),
             "retrospective": bool(self.split["evaluation_is_retrospective"]),
         }
@@ -305,7 +319,7 @@ class FoldData:
 class DailySets(Dataset):
     def __init__(self, data, split):
         selected_daily = data.daily_split(split).reset_index(drop=True)
-        if data.compact_format == "axid_v10_csr_v1":
+        if data.compact_format in {"axid_v10_csr_v1", "mech_dgp_csr_v1"}:
             # Tabular baselines consume the same DailySets.daily object and need
             # the authorized day/Psi columns; workers only read these arrays.
             self.daily = selected_daily.copy()
@@ -324,8 +338,8 @@ class DailySets(Dataset):
             self._order_scale = data.order_scaler.scale.astype(np.float32)
             self._day_num = torch.from_numpy(data.day_scaler.transform(selected_daily))
             self._day_features = torch.from_numpy(data.day_matrix(selected_daily).astype(np.float32))
-            self._inventory = torch.from_numpy(selected_daily.It.to_numpy(np.float32))
-            self._demand = torch.from_numpy(selected_daily.D.to_numpy(np.float32))
+            self._inventory = torch.from_numpy(selected_daily.It.to_numpy(np.float32, copy=True))
+            self._demand = torch.from_numpy(selected_daily.D.to_numpy(np.float32, copy=True))
             return
         self.daily = selected_daily
         self.frames = []

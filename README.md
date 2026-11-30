@@ -14,10 +14,10 @@ SAA/Rolling-SAA/             # 训练集末段固定窗口
 QR/LQR/                      # 线性分位数回归
 QR/GBQR/                     # 梯度提升分位数回归
 QR/DeepQR/                   # DeepSets 直接分位数
-synthetic/
+MECH-DGP/
   configs/confirmed_protocol.yaml   # S4 协议（2500 train / 3000 test, 10x3）
   configs/reference.yaml            # 生成器参数
-  src/axid_synthetic/               # DGP、Oracle、T1-T3、P1-P3、report
+  src/axid_synthetic/              # DGP、Oracle、T1-T3、P1-P3、report
   generated/                        # 本机生成数据，Git 忽略
 configs/                     # 公共 τ、target、模型配置位置
 scripts/                     # 根入口
@@ -47,7 +47,7 @@ git config core.hooksPath .githooks
 ## 运行
 
 ```powershell
-python synthetic/scripts/check_protocol.py
+python MECH-DGP/scripts/check_protocol.py
 python scripts/run_synthetic_experiments.py --family theory --smoke --name s4_theory_smoke
 python scripts/run_synthetic_experiments.py --family performance --smoke --name s4_perf_smoke
 python scripts/run_synthetic_experiments.py --family theory --name theory_s4_main
@@ -71,16 +71,16 @@ python scripts/run_synthetic_experiments.py --family all --name s4_all
 
 ## 协作与提交
 
-当前工作分支为 `yyx`，跟踪 `origin/yyx`。完成一个可验证节点后，先运行测试、ruff 和隐私检查，再 add/commit/push。
+当前工作分支为 `MECH-DGP`，跟踪 `origin/MECH-DGP`。完成一个可验证节点后，先运行测试、ruff 和隐私检查，再 add/commit/push。
 不逐临时编辑提交，不提交失败或未完成节点；原始表、processed 数据、生成样本、权重和结果始终留在本机。
 
 ## 测试
 
 ```powershell
 python -m pytest
-python -m ruff check src tests DAT ETO SAA QR synthetic scripts
-python -m ruff format --check src tests DAT ETO SAA QR synthetic scripts
+python -m ruff check src tests DAT ETO SAA QR MECH-DGP scripts Data/数据预处理.py
+python -m ruff format --check src tests DAT ETO SAA QR MECH-DGP scripts Data/数据预处理.py
 python scripts/check_git_privacy.py --all-tracked
 ```
 
-`data/` 只保留原有真实数据预处理代码，不属于本 S4 实验；S4 实验不读取任何真实表。
+`Data/` 只保留原有真实数据预处理代码，不属于本 S4 实验；S4 实验不读取任何真实表。

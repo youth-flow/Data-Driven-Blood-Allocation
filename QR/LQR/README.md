@@ -4,7 +4,7 @@
 支持 basic / enhanced 两套输入；增强输入只从已知申请计算，类别与标准化只用训练期拟合。各 τ 独立拟合后按固定规则进行非负截断和排序；超参数按验证集所有 τ/target 的平均 P 选择。
 
 ```powershell
-python QR/LQR/scripts/run_experiment.py --data-root synthetic/generated/reference --fold validation --name lqr_check --smoke
+python QR/LQR/scripts/run_experiment.py --data-root MECH-DGP/generated/reference --fold validation --name lqr_check --smoke
 ```
 
 正式运行去掉 `--smoke`；测试时指定 `--fold test --recipe-dir outputs/<development-run>`。

@@ -117,7 +117,7 @@ DataLoader 使用 4 个持久 worker、pinned memory 与异步 GPU 传输。单�
 顺序训练；不得同时启动多个模型争抢显存。
 
 完整机器可读合同见
-`synthetic/configs/confirmed_protocol_v10.yaml`；任何正式运行必须先通过
+`MECH-DGP/configs/confirmed_protocol_v10.yaml`；任何正式运行必须先通过
 `axid_synthetic.contract_v10.validate_contract`。
 
 ## 6. 分阶段入口与本机预算

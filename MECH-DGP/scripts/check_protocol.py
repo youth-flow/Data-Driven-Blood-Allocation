@@ -154,7 +154,7 @@ def validate(protocol):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--protocol", type=Path, default=ROOT / "synthetic/configs/confirmed_protocol.yaml")
+    parser.add_argument("--protocol", type=Path, default=ROOT / "MECH-DGP/configs/confirmed_protocol.yaml")
     args = parser.parse_args()
     protocol = yaml.safe_load(args.protocol.read_text(encoding="utf-8"))
     torch.manual_seed(0)

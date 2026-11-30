@@ -13,7 +13,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="dat-study")
     sub = parser.add_subparsers(dest="command", required=True)
     prep = sub.add_parser("preprocess", help="Read local originals and write fresh derived folds")
-    prep.add_argument("--data-root", type=Path, default=Path("data"))
+    prep.add_argument("--data-root", type=Path, default=Path("Data"))
     prep.add_argument("--output", type=Path)
     prep.add_argument("--fold", choices=["all", *FOLDS], default="all")
     audit = sub.add_parser("audit", help="Verify derived artifacts; report aggregates only")
@@ -34,9 +34,9 @@ def main(argv=None):
     if args.command == "preprocess":
         from runpy import run_path
 
-        script = Path(__file__).resolve().parents[2] / "data" / "数据预处理.py"
+        script = Path(__file__).resolve().parents[2] / "Data" / "数据预处理.py"
         if not script.is_file():
-            raise FileNotFoundError("Run preprocessing from the source checkout: python data/数据预处理.py")
+            raise FileNotFoundError("Run preprocessing from the source checkout: python Data/数据预处理.py")
         preprocess = run_path(str(script))["main"]
 
         forwarded = ["--data-root", str(args.data_root), "--fold", args.fold]

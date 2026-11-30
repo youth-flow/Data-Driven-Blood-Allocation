@@ -72,8 +72,8 @@ def _jsonable(value):
 
 def load_frozen_specs(root):
     root = Path(root).resolve()
-    protocol = yaml.safe_load((root / "synthetic/configs/confirmed_protocol_v10.yaml").read_text(encoding="utf-8"))
-    reference = yaml.safe_load((root / "synthetic/configs/reference_v10.yaml").read_text(encoding="utf-8"))
+    protocol = yaml.safe_load((root / "MECH-DGP/configs/confirmed_protocol_v10.yaml").read_text(encoding="utf-8"))
+    reference = yaml.safe_load((root / "MECH-DGP/configs/reference_v10.yaml").read_text(encoding="utf-8"))
     validate_contract(protocol, reference)
     return protocol, reference
 
@@ -85,10 +85,9 @@ def _mdcev_scale_equivalent(source, target):
     if source_g <= 0 or target_g <= 0:
         return False
     shifted = float(source["log_phi_intercept"]) + math.log(target_g / source_g)
-    return (
-        math.isclose(float(source["gamma_scale"]), float(target["gamma_scale"]), rel_tol=0.0, abs_tol=1e-12)
-        and math.isclose(shifted, float(target["log_phi_intercept"]), rel_tol=0.0, abs_tol=1e-12)
-    )
+    return math.isclose(
+        float(source["gamma_scale"]), float(target["gamma_scale"]), rel_tol=0.0, abs_tol=1e-12
+    ) and math.isclose(shifted, float(target["log_phi_intercept"]), rel_tol=0.0, abs_tol=1e-12)
 
 
 def _target_only_protocol(protocol, target):
@@ -105,16 +104,12 @@ def _target_only_protocol(protocol, target):
     )
     if metrics not in allowed_metrics:
         raise ValueError("Saved protocol has an unexpected target-service metric")
-    normalized["evaluation"]["final_metrics"] = [
-        "P_PF", "P_Oracle", "MeanCost", "Coverage_0.9", "SL_G"
-    ]
+    normalized["evaluation"]["final_metrics"] = ["P_PF", "P_Oracle", "MeanCost", "Coverage_0.9", "SL_G"]
     expected_gate = f"one_shared_G_{float(target):g}"
     gates = list(normalized["implementation_gates"])
     if gates.count(expected_gate) != 1:
         raise ValueError("Saved protocol has an unexpected common-G implementation gate")
-    normalized["implementation_gates"] = [
-        "one_shared_G" if gate == expected_gate else gate for gate in gates
-    ]
+    normalized["implementation_gates"] = ["one_shared_G" if gate == expected_gate else gate for gate in gates]
     metric_gates = {
         "exactly_two_P_mean_cost_and_target_service_rate",
         "exactly_two_P_mean_cost_and_two_service_rates",
@@ -123,8 +118,7 @@ def _target_only_protocol(protocol, target):
     if len(present_metric_gates) != 1:
         raise ValueError("Saved protocol has an unexpected final-metric implementation gate")
     normalized["implementation_gates"] = [
-        "final_metric_scope" if gate in metric_gates else gate
-        for gate in normalized["implementation_gates"]
+        "final_metric_scope" if gate in metric_gates else gate for gate in normalized["implementation_gates"]
     ]
     return normalized
 
@@ -149,9 +143,7 @@ def _load_reused_oracle_prediction(output, data, protocol, expected_code_fingerp
     for field, value in expected.items():
         observed = recipe.get(field)
         if isinstance(value, float):
-            matches = observed is not None and math.isclose(
-                float(observed), value, rel_tol=0.0, abs_tol=1e-12
-            )
+            matches = observed is not None and math.isclose(float(observed), value, rel_tol=0.0, abs_tol=1e-12)
         else:
             matches = observed == value
         if not matches:
@@ -193,9 +185,7 @@ def _validate_reused_evaluation(output, data, protocol, reference):
     p3_code_fingerprint = _require_stage(output, "p3").get("code_fingerprint")
     if legacy_code_fingerprint != p3_code_fingerprint:
         raise ValueError("Saved prediction and P3-stage code fingerprints disagree")
-    oracle_prediction = _load_reused_oracle_prediction(
-        output, data, protocol, legacy_code_fingerprint
-    )
+    oracle_prediction = _load_reused_oracle_prediction(output, data, protocol, legacy_code_fingerprint)
     return oracle_prediction, {
         "reused_frozen_predictions": True,
         "oracle_reused": True,
@@ -296,9 +286,7 @@ def _runtime_config(root, folder, data_root, protocol, method, variant, informat
     neural_training = {
         "learning_rate": float(experiment["peak_learning_rate"]),
         "warmup_steps": (
-            min(int(experiment["warmup_steps"]), max(1, steps // 4))
-            if smoke
-            else int(experiment["warmup_steps"])
+            min(int(experiment["warmup_steps"]), max(1, steps // 4)) if smoke else int(experiment["warmup_steps"])
         ),
         "warmup_start_lr": float(experiment["warmup_start_learning_rate"]),
         "minimum_lr": float(experiment["final_learning_rate"]),
@@ -559,28 +547,26 @@ def run_metrics_stage(root, output, protocol, reference, args):
     _validate_run_mode(data, protocol, args)
     current_code = source_fingerprint(root)
     protocol_targets = [
-        protocol["decision"][field]
-        for field in ("common_G", "hospital_mdcev_G", "blood_center_target_G")
+        protocol["decision"][field] for field in ("common_G", "hospital_mdcev_G", "blood_center_target_G")
     ] + [protocol["performance_experiments"]["targets"][0], reference["target_inventory"]]
     if not all(math.isclose(float(value), COMMON_G, rel_tol=0.0, abs_tol=1e-12) for value in protocol_targets):
         raise RuntimeError("Metrics COMMON_G, protocol targets, and reference target disagree")
     reuse_metadata = None
     if not args.reuse_frozen_evaluation:
         if _require_stage(output, "p3").get("code_fingerprint") != current_code:
-            raise RuntimeError("Code changed after P3; use --reuse-frozen-evaluation only for a verified G-scale change")
+            raise RuntimeError(
+                "Code changed after P3; use --reuse-frozen-evaluation only for a verified G-scale change"
+            )
     train = data.daily_split("train")
     test = data.daily_split("eval")
     demand = test.D.to_numpy(float)
     inventory = test.It.to_numpy(float)
     if args.reuse_frozen_evaluation:
-        oracle_prediction, reuse_metadata = _validate_reused_evaluation(
-            output, data, protocol, reference
-        )
+        oracle_prediction, reuse_metadata = _validate_reused_evaluation(output, data, protocol, reference)
     else:
         oracle_prediction = _oracle_predictions(root, output, data, protocol, args)
     predictions = {
-        name: load_prediction(output, job, data_identity=data.identity)
-        for name, job in _all_prediction_jobs().items()
+        name: load_prediction(output, job, data_identity=data.identity) for name, job in _all_prediction_jobs().items()
     }
     summaries, costs, coverages, services = [], {}, {}, {}
     references = None
@@ -649,16 +635,13 @@ def run_metrics_stage(root, output, protocol, reference, args):
             "target_G": COMMON_G,
             "code_fingerprint": current_code,
             "reference_mean_costs": {
-                name: float(np.mean(references[name]["cost"]))
-                for name in ("SAA", "PF", "Oracle")
+                name: float(np.mean(references[name]["cost"])) for name in ("SAA", "PF", "Oracle")
             },
             "reference_service_rates": {
-                name: float(np.mean(references[name]["service"]))
-                for name in ("SAA", "PF", "Oracle")
+                name: float(np.mean(references[name]["service"])) for name in ("SAA", "PF", "Oracle")
             },
             "reference_coverages": {
-                name: float(np.mean(references[name]["coverage"]))
-                for name in ("SAA", "PF", "Oracle")
+                name: float(np.mean(references[name]["coverage"])) for name in ("SAA", "PF", "Oracle")
             },
             **(reuse_metadata or {"reused_frozen_predictions": False, "oracle_reused": False}),
         },
@@ -700,4 +683,3 @@ def main(argv=None, root=None):
     else:
         run_metrics_stage(root, args.output, protocol, reference, args)
     print(json.dumps({"stage": args.stage, "complete": True, "output": str(args.output)}), flush=True)
-

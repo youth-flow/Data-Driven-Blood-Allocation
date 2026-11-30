@@ -80,8 +80,6 @@ def test_p1_requires_completed_stages_and_explicit_approval(tmp_path):
     output = tmp_path / "v10"
     (output / "stages").mkdir(parents=True)
     for stage in ("data", "p3", "p2"):
-        (output / "stages" / f"{stage}.json").write_text(
-            f'{{"stage":"{stage}","complete":true}}', encoding="utf-8"
-        )
+        (output / "stages" / f"{stage}.json").write_text(f'{{"stage":"{stage}","complete":true}}', encoding="utf-8")
     with pytest.raises(PermissionError, match="--approve-p1"):
         run_model_stage(ROOT, output, protocol, "p1", _args())

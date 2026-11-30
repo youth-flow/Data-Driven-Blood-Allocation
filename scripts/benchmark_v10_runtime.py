@@ -18,7 +18,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-for source in (ROOT / "src", ROOT / "DAT/src", ROOT / "synthetic/src"):
+for source in (ROOT / "src", ROOT / "DAT/src", ROOT / "MECH-DGP/src"):
     if str(source) not in sys.path:
         sys.path.insert(0, str(source))
 
@@ -40,7 +40,7 @@ def main(argv=None):
     if args.train_days % args.batch_size:
         raise ValueError("train-days must be divisible by batch-size")
 
-    reference = yaml.safe_load((ROOT / "synthetic/configs/reference_v10.yaml").read_text(encoding="utf-8"))
+    reference = yaml.safe_load((ROOT / "MECH-DGP/configs/reference_v10.yaml").read_text(encoding="utf-8"))
     reference.update(n_train=args.train_days, n_test=args.test_days, train_seed=101, test_seed=102)
     with tempfile.TemporaryDirectory(prefix="axid_v10_benchmark_") as temporary:
         folder = Path(temporary) / "fold"

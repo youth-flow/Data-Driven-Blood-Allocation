@@ -4,7 +4,7 @@
 结构沿用 Deep Sets：订单 MLP、求和池化、日级 MLP 与融合头；输出为 softplus 正增量的累积和，和 DAT 使用相同形式的单调分位数变换与 softplus-pinball 损失。它不导入 DAT 或 Set-ETO，且不声称与 DAT 参数量完全相同。
 
 ```powershell
-python QR/DeepQR/scripts/run_experiment.py --data-root synthetic/generated/reference --fold validation --name deepqr_check --smoke
+python QR/DeepQR/scripts/run_experiment.py --data-root MECH-DGP/generated/reference --fold validation --name deepqr_check --smoke
 ```
 
 正式运行去掉 `--smoke`；测试时指定 `--fold test --recipe-dir outputs/<development-run>`。
