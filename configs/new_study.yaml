@@ -1,0 +1,158 @@
+schema_version: 1
+study_name: new
+seed: 20261130
+
+data:
+  processed_root: tmp/preprocess_mech_no_means
+  fold: final2020
+  train_start: 2013-01-18
+  train_end: 2019-12-28
+  gap_start: 2019-12-29
+  gap_end: 2019-12-31
+  test_start: 2020-01-01
+  test_end: 2020-11-30
+  training_protocol: fixed_steps_no_validation
+  patient_dim: 17
+  operational_day_dim: 22
+  inventory_dim: 1
+
+decision:
+  tau: 0.9
+  target_inventory: 280.0
+  underage_weight: 0.9
+  overage_weight: 0.1
+  patient_allocation_cap: 20.0
+
+theory:
+  family: simple_analytic_quantile
+  performance_comparisons: false
+  experiments: [estimation_error, approximation_error, consistency, permutation_check]
+  sample_sizes: [500, 1000, 2000, 4000, 8000, 16000, 32000]
+  widths: [4, 8, 16, 32, 64]
+  repetitions:
+    estimation: 200
+    approximation: 10
+    consistency: 30
+  test_states: 100000
+
+mech:
+  role: synthetic_pretraining_only
+  rank: 2
+  calibration_artifact: outputs/new/artifacts/mech_calibration.json
+  mdcev_artifact: outputs/new/artifacts/mech_mdcev_rank2.npz
+  synthetic_root: outputs/new/artifacts/mech_pretraining
+  synthetic_pretrain_days: 524288
+  synthetic_diagnostic_days: 2048
+  conditional_draws: 2048
+  conditional_chunk_paths: 256
+  seed: 2026111401
+  fit:
+    starts: 3
+    adam_steps: 400
+    lbfgs_steps: 80
+    learning_rate: 0.02
+    gradient_tolerance: 0.001
+
+dat:
+  config: DAT/configs/main.yaml
+  pretrained_checkpoints:
+    full: outputs/new/artifacts/dat_mech_pretrained_full.pt
+    no_self_attention: outputs/new/artifacts/dat_mech_pretrained_no_self_attention.pt
+    no_day_query: outputs/new/artifacts/dat_mech_pretrained_no_day_query.pt
+    mean_pool: outputs/new/artifacts/dat_mech_pretrained_mean_pool.pt
+    sum_pool: outputs/new/artifacts/dat_mech_pretrained_sum_pool.pt
+  synthetic_pretrain_steps: 16384
+  fixed_real_steps: 2048
+  batch_size: 64
+  seeds: [20261130, 20261131, 20261132, 20261133, 20261134]
+
+transfer:
+  primary_mode: lora
+  lora:
+    rank: 8
+    alpha: 16.0
+    target_modules:
+      - patient_encoder.mlp.net.*
+      - self_attention.in_proj_weight
+      - self_attention.out_proj
+      - day_encoder.net.*
+      - cross_attention.in_proj_weight
+      - cross_attention.out_proj
+      - day_ffn.net.*
+      - head
+  full_finetune_ablation: true
+  synthetic_only_ablation: true
+
+groups:
+  comparison:
+    - DAT-PT-LoRA
+    - PTO-MECH
+    - SAA
+    - wSAA
+    - LQR
+    - GBQR
+    - DeepQR
+    - DeepSets-ETO
+    - DAT-Scratch
+  ablation:
+    - Full
+    - No-SA
+    - No-State-Patient
+    - Mean-Pool
+    - Sum-Pool
+    - DAT-Scratch
+    - Synthetic-Only
+    - PT-Full-FT
+    - PT-LoRA
+  information:
+    L0:
+      day_groups: [calendar, history, inventory]
+      patient_tokens: false
+    L1:
+      day_groups: [calendar, history, inventory, volume_pressure]
+      patient_tokens: false
+    L2:
+      day_groups: [calendar, history, inventory, all_patient_summaries]
+      patient_tokens: false
+    L3:
+      day_groups: [calendar, history, inventory, all_patient_summaries]
+      patient_tokens: true
+  information_columns:
+    calendar: [dow_sin, dow_cos, doy_sin, doy_cos, is_weekend]
+    history:
+      - past_D_lag1
+      - past_D_roll7_mean
+      - past_D_roll7_std
+      - past_D_lag7
+      - past_D_new_lag1
+      - past_D_new_roll7_mean
+      - past_new_applications_count_lag1
+      - past_new_applications_count_roll7_mean
+    inventory: [It]
+    volume_pressure: [n_orders, request_use_sum, request_reserve_sum]
+    all_patient_summaries:
+      - n_orders
+      - hb_mean
+      - hb_p10
+      - hct_mean
+      - hct_p10
+      - request_use_sum
+      - request_use_p90
+      - request_reserve_sum
+      - request_reserve_p90
+
+evaluation:
+  metrics: [MeanCost, Coverage_0.9, SL_280, Pinball, P_vs_SAA]
+  forbidden_metrics: [P_Oracle]
+  bootstrap:
+    type: paired_moving_block
+    replicates: 2000
+    block_days: 7
+    robustness_block_days: 14
+  primary_reference: DAT-PT-LoRA
+  multiplicity: holm
+
+output:
+  root: outputs/new
+  artifact_dir: outputs/new/artifacts
+  require_manifest_hashes: true

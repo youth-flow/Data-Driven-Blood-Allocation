@@ -799,6 +799,39 @@ def finish_export(
         "order_num_cols": order_num,
         "order_cat_cols": order_cat,
         "day_feature_cols": day_cols,
+        "information_groups": {
+            # L0: calendar and strictly lagged history; opening inventory is
+            # always appended by FoldData and is therefore not listed here.
+            "day_context": [
+                "dow_sin",
+                "dow_cos",
+                "doy_sin",
+                "doy_cos",
+                "is_weekend",
+                "past_D_lag1",
+                "past_D_roll7_mean",
+                "past_D_roll7_std",
+                "past_D_lag7",
+                "past_D_new_lag1",
+                "past_D_new_roll7_mean",
+                "past_new_applications_count_lag1",
+                "past_new_applications_count_roll7_mean",
+            ],
+            # L1 adds three morning workload totals without patient tokens.
+            "day_basic": ["n_orders", "request_use_sum", "request_reserve_sum"],
+            # L2 adds all remaining aggregates of the visible morning set.
+            "day_clinical": [
+                "hb_mean",
+                "hb_p10",
+                "hct_mean",
+                "hct_p10",
+                "request_use_p90",
+                "request_reserve_p90",
+            ],
+            # L3 adds the complete visible patient set at the same input width.
+            "order_basic_num": order_num,
+            "order_basic_cat": order_cat,
+        },
         "excluded_from_model_inputs": excluded,
         "temporal": identity,
         "notes": {

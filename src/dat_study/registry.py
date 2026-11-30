@@ -8,28 +8,20 @@ PACKAGES = {
     "DAT": "datransformer",
     "SAA": "saa_experiment",
     "wSAA": "wsaa_experiment",
-    "Flat": "flat_experiment",
-    "Flat-ETO": "flat_eto",
     "Set-ETO": "set_eto",
-    "Rolling-SAA": "rolling_saa",
     "LQR": "lqr_experiment",
     "GBQR": "gbqr_experiment",
     "DeepQR": "deep_qr",
-    "Historical-Receipt": "historical_receipt",
 }
 
 MODEL_PATHS = {
     "DAT": "DAT",
     "SAA": "SAA/SAA",
     "wSAA": "SAA/wSAA",
-    "Flat": "ETO/Flat",
-    "Rolling-SAA": "SAA/Rolling-SAA",
-    "Flat-ETO": "ETO/Flat-ETO",
     "Set-ETO": "ETO/Set-ETO",
     "LQR": "QR/LQR",
     "GBQR": "QR/GBQR",
     "DeepQR": "QR/DeepQR",
-    "Historical-Receipt": "Historical-Receipt",
 }
 
 

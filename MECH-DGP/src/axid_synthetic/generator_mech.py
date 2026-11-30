@@ -1,8 +1,7 @@
 """End-to-end calibration and simulation for the MECH-DGP.
 
 MECH-DGP is the short name for the
-``MDCEV-Based Empirically Calibrated Hierarchical DGP``.  The frozen legacy
-v10 generator is intentionally not modified by this implementation.
+``MDCEV-Based Empirically Calibrated Hierarchical DGP``.
 """
 
 from __future__ import annotations
@@ -200,9 +199,11 @@ def packed_mdcev_training_data(processed: str | Path, calibration: MECHCalibrati
 def fit_mdcev_from_processed(
     processed: str | Path,
     calibration: MECHCalibration,
-    ranks: Sequence[int] = (0, 1, 2),
+    ranks: Sequence[int] = (2,),
     **fit_options,
 ) -> MECHMDCEVFit:
+    if tuple(ranks) != (2,):
+        raise ValueError("The current MECH-DGP protocol fixes the MDCEV interaction rank at two")
     data = packed_mdcev_training_data(processed, calibration)
     selected, fits = fit_bounded_mdcev_candidates(data, ranks=ranks, **fit_options)
     return MECHMDCEVFit.from_rank_fits(selected, fits, calibration.fingerprint())

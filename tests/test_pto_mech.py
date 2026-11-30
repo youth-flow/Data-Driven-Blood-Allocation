@@ -1,0 +1,65 @@
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import dat_study.pto_mech as pto
+from axid_synthetic.mech_calibration import DAY_OPERATIONAL_FEATURES, PATIENT_FEATURES
+
+
+def _fold():
+    days = pd.to_datetime(["2020-01-01", "2020-01-02"])
+    daily = pd.DataFrame(
+        {
+            "decision_day": days,
+            "It": [300.0, 310.0],
+            **{name: np.arange(2, dtype=float) + j for j, name in enumerate(DAY_OPERATIONAL_FEATURES)},
+        }
+    )
+    orders = pd.DataFrame(
+        {
+            "decision_day": [days[1], days[1]],
+            **{name: [float(j), float(j + 1)] for j, name in enumerate(PATIENT_FEATURES)},
+        }
+    )
+    return SimpleNamespace(
+        eval_role="test",
+        split={"evaluation_start": "2020-01-01", "evaluation_end": "2020-11-30"},
+        order_num_cols=list(PATIENT_FEATURES),
+        day_cols=list(DAY_OPERATIONAL_FEATURES),
+        daily_split=lambda _: daily.copy(),
+        order_split=lambda _: orders.copy(),
+    )
+
+
+def test_predict_pto_mech_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
+    monkeypatch.setattr(pto.MECHMDCEVFit, "load", lambda _: SimpleNamespace(selected_rank=2))
+
+    class FakeMechanism:
+        def __init__(self, calibration, fitted):
+            pass
+
+        def simulate_conditional_demand(self, patients, day, inventory, **kwargs):
+            calls.append((patients.shape, day.copy(), inventory, kwargs))
+            return np.array([1.0, 3.0, 2.0, 4.0]) + len(patients)
+
+    monkeypatch.setattr(pto, "MECHDGP", FakeMechanism)
+    result = pto.predict_pto_mech(
+        _fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4, chunk_paths=2, seed=17
+    )
+    assert result.shape == (2, 1)
+    assert result[:, 0].tolist() == [4.0, 6.0]
+    assert calls[0][0] == (0, 17)
+    assert calls[1][0] == (2, 17)
+    assert calls[0][3] == {"draws": 4, "chunk_paths": 2, "seed": 17}
+    assert calls[1][3]["seed"] == 18
+
+
+def test_predict_pto_mech_rejects_nonprotocol_rank(monkeypatch, tmp_path):
+    monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
+    monkeypatch.setattr(pto.MECHMDCEVFit, "load", lambda _: SimpleNamespace(selected_rank=1))
+    with pytest.raises(ValueError, match="rank at two"):
+        pto.predict_pto_mech(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)

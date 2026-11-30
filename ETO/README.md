@@ -1,5 +1,3 @@
 # ETO
 
-Set-ETO 与 Flat-ETO 各自独立实现。Set-ETO 的三个分布族在其 configs 与 distributions.py 内部管理，不另建模型目录。
-
-统一入口：根目录 `scripts/run_synthetic_experiments.py`。各模型也有自己的 `scripts/run_experiment.py`。
+当前分支只保留 P1 使用的 `Set-ETO`，结果表中记为 `DeepSets-ETO`。统一入口为根目录 `scripts/run_new_study.py`。

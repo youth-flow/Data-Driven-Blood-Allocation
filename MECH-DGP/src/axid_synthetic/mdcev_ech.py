@@ -1,12 +1,11 @@
 """Bounded-MDCEV allocation and likelihood for the MECH-DGP.
 
-This module is intentionally independent of the frozen AXID-DC v10 generator.
-It implements the terminal structural layer of the MDCEV-Based Empirically
+This module implements the terminal structural layer of the MDCEV-Based Empirically
 Calibrated Hierarchical DGP:
 
 * 17 standardized patient covariates in ``log(gamma)``;
 * 17 patient and 22 operational-day covariates in ``log(phi)``;
-* a rank-0, rank-1, or rank-2 patient-by-day interaction;
+* a rank-2 patient-by-day interaction in the current study protocol;
 * a centred, unit-scale Gumbel disturbance; and
 * the common inventory target ``G=280`` and patient allocation bound ``20 U``.
 

@@ -6,17 +6,13 @@ import yaml
 METHODS = (
     "SAA",
     "wSAA",
-    "Flat",
     "Set-ETO",
-    "Flat-ETO",
     "DAT",
-    "Rolling-SAA",
     "LQR",
     "GBQR",
     "DeepQR",
-    "Historical-Receipt",
 )
-FOLDS = ("val2017", "val2018", "val2019", "final2020")
+FOLDS = ("final2020",)
 
 
 def _merge(base, updates):
@@ -68,7 +64,7 @@ def smoke_config(config):
         config["training"].update(epochs=1, batch_size=8, patience=1)
     if "wsaa" in config:
         config["wsaa"]["n_estimators"] = 8
-    for section in ("lqr", "gbqr", "rolling_saa"):
+    for section in ("lqr", "gbqr"):
         if section in config and "grid" in config[section]:
             config[section]["grid"] = {k: v[:1] for k, v in config[section]["grid"].items()}
     if "gbqr" in config:

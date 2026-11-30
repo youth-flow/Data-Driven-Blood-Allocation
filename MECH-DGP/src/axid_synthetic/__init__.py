@@ -1,1 +1,1 @@
-"""Synthetic AXID generators and privacy-safe calibration from derived tables."""
+"""MECH-DGP calibration, rank-two MDCEV fitting, and generation."""

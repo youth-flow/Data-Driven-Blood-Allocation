@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from math import comb, cos, pi
+from pathlib import Path
 import numpy as np
 import torch
 from dat_study.runtime import device_for, loader, to_device, prepare_fit, cpu_state
@@ -9,6 +10,13 @@ from .model import build_model
 from .constraints import project_parameters
 from .experiments import experiment_config
 from .losses import pinball_loss
+from .transfer import (
+    DEFAULT_LORA_TARGETS,
+    adapter_payload,
+    inject_lora,
+    load_pretrained_checkpoint,
+    trainable_parameter_summary,
+)
 
 
 def scalar_config(config, tau):
@@ -229,4 +237,114 @@ def fit_predict(data, config, recipe=None):
             "training_mode": "independent_scalar_pinball",
         },
         {"scalar_models": models, "metadata": data.metadata()},
+    )
+
+
+TRANSFER_MODES = frozenset({"scratch", "synthetic_only", "full_finetune", "lora"})
+
+
+def fit_transfer_predict(data, config, transfer=None, recipe=None):
+    """Fit/evaluate DAT under one of the four real-study transfer modes.
+
+    ``transfer`` keys are ``mode`` and, except for ``scratch``, ``checkpoint``.
+    LoRA additionally accepts ``rank``, ``alpha``, and ``target_modules``;
+    ``strict`` controls base-checkpoint loading for all pretrained modes.
+    """
+
+    settings = dict(transfer or {})
+    mode = str(settings.get("mode", "scratch"))
+    if mode not in TRANSFER_MODES:
+        raise ValueError(f"Unknown DAT transfer mode {mode!r}; expected one of {sorted(TRANSFER_MODES)}")
+    if mode == "scratch":
+        return fit_predict(data, config, recipe)
+    if settings.get("checkpoint") is None:
+        raise ValueError(f"DAT transfer mode {mode!r} requires 'checkpoint'")
+    if mode == "lora" and settings.get("rank") is None:
+        raise ValueError("DAT LoRA transfer requires 'rank'")
+
+    checkpoint = settings["checkpoint"]
+    strict = bool(settings.get("strict", True))
+    predictions, results = [], {}
+    scalar_models, scalar_adapters = [], []
+    for tau in config["taus"]:
+        selected = scalar_config(config, tau)
+        selected["seed"] = config["seed"] + int(round(tau * 10000))
+        frozen = None
+        if recipe is not None:
+            if str(tau) not in recipe.get("selection", {}).get("tau_epochs", {}):
+                raise ValueError("Scalar DAT transfer requires frozen epochs for every tau")
+            frozen = {"epochs": recipe["selection"]["tau_epochs"][str(tau)]}
+        training, evaluation, validation, epochs = prepare_fit(data, selected, frozen)
+        selected["model"]["head"]["initial_quantile"] = float(
+            np.quantile(training.daily.D.to_numpy(float), tau, method="higher")
+        )
+        model = new_dat(data, selected)
+        load_pretrained_checkpoint(model, checkpoint, tau=tau, strict=strict)
+
+        if mode == "synthetic_only":
+            model.requires_grad_(False)
+            result = {
+                "epochs": 0,
+                "optimizer_steps": 0,
+                "history": [],
+                "transfer_mode": mode,
+                **trainable_parameter_summary(model),
+            }
+        elif mode == "full_finetune":
+            model.requires_grad_(True)
+            result = fit_daily(model, "DAT-full-finetune", training, data, selected, epochs, validation)
+            result.update(transfer_mode=mode, **trainable_parameter_summary(model))
+        else:
+            spec = inject_lora(
+                model,
+                settings.get("target_modules", DEFAULT_LORA_TARGETS),
+                rank=int(settings["rank"]),
+                alpha=settings.get("alpha"),
+                freeze_base=True,
+            )
+            # Projecting the whole parametrized model would also rescale the
+            # frozen synthetic checkpoint.  LoRA therefore trains unconstrained
+            # low-rank increments while preserving the base exactly.
+            lora_config = deepcopy(selected)
+            lora_config.setdefault("constraints", {})["enabled"] = False
+            result = fit_daily(model, "DAT-LoRA", training, data, lora_config, epochs, validation)
+            result.update(
+                transfer_mode=mode,
+                lora_rank=spec.rank,
+                lora_alpha=spec.alpha,
+                lora_targets=list(spec.injected_parameters),
+                **trainable_parameter_summary(model),
+            )
+            scalar_adapters.append(
+                {
+                    "tau": float(tau),
+                    "config": experiment_config(selected, data),
+                    **adapter_payload(model, {"tau": float(tau), "mode": mode}),
+                }
+            )
+
+        predictions.append(predict(model, "DAT", evaluation, data, selected))
+        results[str(tau)] = result
+        if mode != "lora":
+            scalar_models.append(
+                {"tau": float(tau), "config": experiment_config(selected, data), "model_state": cpu_state(model)}
+            )
+
+    artifact = {
+        "metadata": data.metadata(),
+        "transfer_mode": mode,
+        "base_checkpoint": str(checkpoint) if isinstance(checkpoint, (str, Path)) else None,
+    }
+    artifact["scalar_adapters" if mode == "lora" else "scalar_models"] = (
+        scalar_adapters if mode == "lora" else scalar_models
+    )
+    return (
+        np.concatenate(predictions, axis=1),
+        {
+            "epochs": max(result["epochs"] for result in results.values()),
+            "selection": {"tau_epochs": {tau: result["epochs"] for tau, result in results.items()}},
+            "scalar_fits": results,
+            "training_mode": mode,
+        },
+        artifact,
     )

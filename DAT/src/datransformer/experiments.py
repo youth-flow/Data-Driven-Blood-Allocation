@@ -11,7 +11,7 @@ ABLATIONS = (
     "lite_mean_pool",
     "lite_sum_pool",
 )
-INFORMATION = ("full", "L0", "L1", "L2", "L3", "L4")
+INFORMATION = ("full", "L0", "L1", "L2", "L3")
 
 
 def experiment_config(config, data):
@@ -24,7 +24,7 @@ def experiment_config(config, data):
         raise ValueError("Change structure or information in one experiment, not both")
     active_day, active_num, active_cat = set(data.day_cols), set(data.order_num_cols), set(data.order_cat_cols)
     drop_set = False
-    if level not in {"full", "L4"}:
+    if level != "full":
         groups = data.schema.get("information_groups")
         if not groups:
             raise ValueError("Information profiles require an explicit feature-group schema")

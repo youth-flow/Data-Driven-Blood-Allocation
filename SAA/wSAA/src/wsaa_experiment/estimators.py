@@ -99,7 +99,7 @@ class RandomForestWeights:
 
     def weights(self, x: np.ndarray) -> np.ndarray:
         if len(x) * len(self.train_leaves_) > 50_000_000:
-            raise MemoryError("Dense forest weights are disabled at v10 scale; use predict_quantiles")
+            raise MemoryError("Dense forest weights are disabled at study scale; use predict_quantiles")
         query = self.model_.apply(x)
         result = np.zeros((len(x), len(self.train_leaves_)), dtype=np.float64)
         for tree in range(self.train_leaves_.shape[1]):

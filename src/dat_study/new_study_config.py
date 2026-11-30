@@ -1,0 +1,367 @@
+"""Strict configuration contract for the ``new`` study.
+
+The old repository contains several historical experiment configurations.  This
+module intentionally accepts only the frozen design used by
+``scripts/run_new_study.py`` so that a stale validation split, MDCEV rank, or
+performance metric cannot silently enter the new results.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import date
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Mapping
+
+import yaml
+
+
+TOP_LEVEL_KEYS = {
+    "schema_version",
+    "study_name",
+    "seed",
+    "data",
+    "decision",
+    "theory",
+    "mech",
+    "dat",
+    "transfer",
+    "groups",
+    "evaluation",
+    "output",
+}
+REAL_GROUPS = ("comparison", "ablation", "information")
+GROUP_IDS = {"P1": "comparison", "P2": "ablation", "P3": "information"}
+BRIDGE_STAGES = ("calibrate", "fit-mdcev", "generate", "pretrain")
+REQUIRED_METRICS = {"MeanCost", "Coverage_0.9", "SL_280", "Pinball", "P_vs_SAA"}
+EXPECTED_COMPARISON = (
+    "DAT-PT-LoRA",
+    "PTO-MECH",
+    "SAA",
+    "wSAA",
+    "LQR",
+    "GBQR",
+    "DeepQR",
+    "DeepSets-ETO",
+    "DAT-Scratch",
+)
+EXPECTED_ABLATION = (
+    "Full",
+    "No-SA",
+    "No-State-Patient",
+    "Mean-Pool",
+    "Sum-Pool",
+    "DAT-Scratch",
+    "Synthetic-Only",
+    "PT-Full-FT",
+    "PT-LoRA",
+)
+
+
+class NewStudyConfigError(ValueError):
+    """Raised when the frozen new-study contract is violated."""
+
+
+def _mapping(value: Any, name: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise NewStudyConfigError(f"{name} must be a mapping")
+    return dict(value)
+
+
+def _require(mapping: Mapping[str, Any], keys: set[str], name: str) -> None:
+    missing = keys - set(mapping)
+    if missing:
+        raise NewStudyConfigError(f"{name} is missing required keys: {sorted(missing)}")
+
+
+def _unique_sequence(value: Any, name: str) -> tuple[Any, ...]:
+    if not isinstance(value, list) or not value:
+        raise NewStudyConfigError(f"{name} must be a nonempty list")
+    sequence = tuple(value)
+    if len(sequence) != len(set(sequence)):
+        raise NewStudyConfigError(f"{name} must not contain duplicates")
+    return sequence
+
+
+def _as_date(value: Any, name: str) -> date:
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError as exc:
+        raise NewStudyConfigError(f"{name} must be an ISO date") from exc
+
+
+def _path_within_repo(value: Any, name: str, repo_root: Path) -> str:
+    path = Path(str(value))
+    resolved = (repo_root / path).resolve() if not path.is_absolute() else path.resolve()
+    try:
+        resolved.relative_to(repo_root)
+    except ValueError as exc:
+        raise NewStudyConfigError(f"{name} must remain inside the repository") from exc
+    return str(resolved)
+
+
+def _expanded_columns(groups: Mapping[str, Any], level: str) -> set[str]:
+    information = _mapping(groups["information"], "groups.information")
+    spec = _mapping(information[level], f"groups.information.{level}")
+    columns = _mapping(groups["information_columns"], "groups.information_columns")
+    expanded: set[str] = set()
+    for group in spec.get("day_groups", []):
+        if group not in columns:
+            raise NewStudyConfigError(f"Unknown information column group: {group}")
+        expanded.update(_unique_sequence(columns[group], f"groups.information_columns.{group}"))
+    return expanded
+
+
+def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Path | None = None) -> dict[str, Any]:
+    """Validate and normalize a new-study mapping without mutating the input."""
+
+    config = deepcopy(_mapping(config, "configuration"))
+    unknown = set(config) - TOP_LEVEL_KEYS
+    if unknown:
+        raise NewStudyConfigError(f"Unknown top-level configuration keys: {sorted(unknown)}")
+    _require(config, TOP_LEVEL_KEYS, "configuration")
+    if config["schema_version"] != 1 or config["study_name"] != "new":
+        raise NewStudyConfigError("Only schema_version=1 and study_name='new' are supported")
+    if not isinstance(config["seed"], int):
+        raise NewStudyConfigError("seed must be an integer")
+
+    data = _mapping(config["data"], "data")
+    _require(
+        data,
+        {
+            "processed_root",
+            "fold",
+            "train_start",
+            "train_end",
+            "gap_start",
+            "gap_end",
+            "test_start",
+            "test_end",
+            "training_protocol",
+            "patient_dim",
+            "operational_day_dim",
+            "inventory_dim",
+        },
+        "data",
+    )
+    if data["fold"] != "final2020":
+        raise NewStudyConfigError("The new study uses final2020 only")
+    dates = {
+        name: _as_date(data[name], f"data.{name}")
+        for name in ("train_start", "train_end", "gap_start", "gap_end", "test_start", "test_end")
+    }
+    if dates["test_start"] != date(2020, 1, 1) or dates["test_end"] != date(2020, 11, 30):
+        raise NewStudyConfigError("The untouched test window must be 2020-01-01 through 2020-11-30")
+    if not (
+        dates["train_start"]
+        <= dates["train_end"]
+        < dates["gap_start"]
+        <= dates["gap_end"]
+        < dates["test_start"]
+        <= dates["test_end"]
+    ):
+        raise NewStudyConfigError("Training, gap, and test dates are not chronological")
+    if data["training_protocol"] != "fixed_steps_no_validation":
+        raise NewStudyConfigError("Real-data training must use fixed steps without validation selection")
+    if (data["patient_dim"], data["operational_day_dim"], data["inventory_dim"]) != (17, 22, 1):
+        raise NewStudyConfigError("The real-data contract is patient=17, operational day=22, inventory=1")
+
+    decision = _mapping(config["decision"], "decision")
+    _require(
+        decision,
+        {"tau", "target_inventory", "underage_weight", "overage_weight", "patient_allocation_cap"},
+        "decision",
+    )
+    if float(decision["tau"]) != 0.9 or float(decision["target_inventory"]) != 280.0:
+        raise NewStudyConfigError("The frozen decision pair is tau=0.9 and target_inventory=280")
+    if abs(float(decision["underage_weight"]) + float(decision["overage_weight"]) - 1.0) > 1e-12:
+        raise NewStudyConfigError("Decision weights must sum to one")
+    if float(decision["patient_allocation_cap"]) <= 0:
+        raise NewStudyConfigError("patient_allocation_cap must be positive")
+
+    theory = _mapping(config["theory"], "theory")
+    _require(
+        theory,
+        {"family", "performance_comparisons", "experiments", "sample_sizes", "widths", "repetitions", "test_states"},
+        "theory",
+    )
+    if theory["family"] != "simple_analytic_quantile" or theory["performance_comparisons"] is not False:
+        raise NewStudyConfigError("Controlled theory must use the simple analytic DGP and no performance comparisons")
+    if set(_unique_sequence(theory["experiments"], "theory.experiments")) != {
+        "estimation_error",
+        "approximation_error",
+        "consistency",
+        "permutation_check",
+    }:
+        raise NewStudyConfigError("Theory experiments must be estimation, approximation, consistency, and permutation")
+    if any(int(value) <= 1 for value in _unique_sequence(theory["sample_sizes"], "theory.sample_sizes")):
+        raise NewStudyConfigError("Theory sample sizes must exceed one")
+    if any(int(value) <= 0 for value in _unique_sequence(theory["widths"], "theory.widths")):
+        raise NewStudyConfigError("Theory widths must be positive")
+    repetitions = _mapping(theory["repetitions"], "theory.repetitions")
+    _require(repetitions, {"estimation", "approximation", "consistency"}, "theory.repetitions")
+    if any(int(repetitions[name]) <= 0 for name in ("estimation", "approximation", "consistency")):
+        raise NewStudyConfigError("Theory repetition counts must be positive")
+
+    mech = _mapping(config["mech"], "mech")
+    _require(
+        mech,
+        {
+            "role",
+            "rank",
+            "calibration_artifact",
+            "mdcev_artifact",
+            "synthetic_root",
+            "synthetic_pretrain_days",
+            "synthetic_diagnostic_days",
+            "conditional_draws",
+            "conditional_chunk_paths",
+            "seed",
+            "fit",
+        },
+        "mech",
+    )
+    if mech["role"] != "synthetic_pretraining_only":
+        raise NewStudyConfigError("MECH-DGP may only be used as the synthetic-pretraining bridge")
+    if mech["rank"] != 2:
+        raise NewStudyConfigError("MDCEV rank is frozen at 2")
+    if int(mech["synthetic_pretrain_days"]) <= 0 or int(mech["synthetic_diagnostic_days"]) <= 0:
+        raise NewStudyConfigError("Synthetic day counts must be positive")
+    if int(mech["conditional_draws"]) != 2048 or int(mech["conditional_chunk_paths"]) != 256:
+        raise NewStudyConfigError("PTO-MECH Monte Carlo is frozen at 2048 draws in chunks of 256 paths")
+
+    dat = _mapping(config["dat"], "dat")
+    _require(
+        dat,
+        {"config", "pretrained_checkpoints", "synthetic_pretrain_steps", "fixed_real_steps", "batch_size", "seeds"},
+        "dat",
+    )
+    if (
+        int(dat["synthetic_pretrain_steps"]) != 16384
+        or int(dat["fixed_real_steps"]) <= 0
+        or int(dat["batch_size"]) <= 0
+    ):
+        raise NewStudyConfigError("DAT uses 16384 synthetic pretraining steps and positive real steps/batch size")
+    if any(not isinstance(seed, int) for seed in _unique_sequence(dat["seeds"], "dat.seeds")):
+        raise NewStudyConfigError("DAT seeds must be integers")
+    checkpoints = _mapping(dat["pretrained_checkpoints"], "dat.pretrained_checkpoints")
+    expected_variants = {"full", "no_self_attention", "no_day_query", "mean_pool", "sum_pool"}
+    if set(checkpoints) != expected_variants:
+        raise NewStudyConfigError("DAT requires one matched pretraining checkpoint for every P2 structure")
+
+    transfer = _mapping(config["transfer"], "transfer")
+    _require(transfer, {"primary_mode", "lora", "full_finetune_ablation", "synthetic_only_ablation"}, "transfer")
+    if transfer["primary_mode"] != "lora":
+        raise NewStudyConfigError("LoRA is the primary real-data transfer mode")
+    lora = _mapping(transfer["lora"], "transfer.lora")
+    _require(lora, {"rank", "alpha", "target_modules"}, "transfer.lora")
+    if int(lora["rank"]) <= 0 or float(lora["alpha"]) <= 0:
+        raise NewStudyConfigError("LoRA rank and alpha must be positive")
+    _unique_sequence(lora["target_modules"], "transfer.lora.target_modules")
+
+    groups = _mapping(config["groups"], "groups")
+    _require(groups, {"comparison", "ablation", "information", "information_columns"}, "groups")
+    if _unique_sequence(groups["comparison"], "groups.comparison") != EXPECTED_COMPARISON:
+        raise NewStudyConfigError("P1 comparison list differs from the frozen design")
+    if _unique_sequence(groups["ablation"], "groups.ablation") != EXPECTED_ABLATION:
+        raise NewStudyConfigError("P2 ablation list differs from the frozen design")
+    information = _mapping(groups["information"], "groups.information")
+    if set(information) != {"L0", "L1", "L2", "L3"}:
+        raise NewStudyConfigError("P3 information levels must be exactly L0, L1, L2, and L3")
+    for level in information:
+        spec = _mapping(information[level], f"groups.information.{level}")
+        _require(spec, {"day_groups", "patient_tokens"}, f"groups.information.{level}")
+        _unique_sequence(spec["day_groups"], f"groups.information.{level}.day_groups")
+        if not isinstance(spec["patient_tokens"], bool):
+            raise NewStudyConfigError(f"groups.information.{level}.patient_tokens must be boolean")
+    if any(information[level]["patient_tokens"] for level in ("L0", "L1", "L2")):
+        raise NewStudyConfigError("L0-L2 cannot see patient tokens")
+    if information["L3"]["patient_tokens"] is not True:
+        raise NewStudyConfigError("L3 must see patient tokens")
+    expanded = {level: _expanded_columns(groups, level) for level in information}
+    if not (expanded["L0"] < expanded["L1"] < expanded["L2"] == expanded["L3"]):
+        raise NewStudyConfigError("P3 must satisfy L0 < L1 < L2 and L2/L3 must share day information")
+    if len(expanded["L2"]) != 23:
+        raise NewStudyConfigError("The full day state must contain 22 operational fields plus inventory")
+
+    evaluation = _mapping(config["evaluation"], "evaluation")
+    _require(
+        evaluation,
+        {"metrics", "forbidden_metrics", "bootstrap", "primary_reference", "multiplicity"},
+        "evaluation",
+    )
+    metrics = set(_unique_sequence(evaluation["metrics"], "evaluation.metrics"))
+    forbidden = set(_unique_sequence(evaluation["forbidden_metrics"], "evaluation.forbidden_metrics"))
+    if metrics != REQUIRED_METRICS or "P_Oracle" not in forbidden or metrics & forbidden:
+        raise NewStudyConfigError("Evaluation metrics must include both service metrics and exclude P_Oracle")
+    bootstrap = _mapping(evaluation["bootstrap"], "evaluation.bootstrap")
+    _require(bootstrap, {"type", "replicates", "block_days", "robustness_block_days"}, "evaluation.bootstrap")
+    if (
+        bootstrap["type"] != "paired_moving_block"
+        or int(bootstrap["replicates"]) != 2000
+        or int(bootstrap["block_days"]) != 7
+        or int(bootstrap["robustness_block_days"]) != 14
+    ):
+        raise NewStudyConfigError("Evaluation requires paired moving-block bootstrap: 2000 repeats, blocks 7 and 14")
+
+    output = _mapping(config["output"], "output")
+    _require(output, {"root", "artifact_dir", "require_manifest_hashes"}, "output")
+    if output["require_manifest_hashes"] is not True:
+        raise NewStudyConfigError("Artifact manifests must contain hashes")
+
+    semantic_hash = config_hash(config)
+    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    path_keys = {
+        ("data", "processed_root"),
+        ("mech", "calibration_artifact"),
+        ("mech", "mdcev_artifact"),
+        ("mech", "synthetic_root"),
+        ("dat", "config"),
+        ("output", "root"),
+        ("output", "artifact_dir"),
+    }
+    for section, key in path_keys:
+        config[section][key] = _path_within_repo(config[section][key], f"{section}.{key}", root)
+    config["dat"]["pretrained_checkpoints"] = {
+        variant: _path_within_repo(path, f"dat.pretrained_checkpoints.{variant}", root)
+        for variant, path in config["dat"]["pretrained_checkpoints"].items()
+    }
+    config["_meta"] = {
+        "repo_root": str(root),
+        "group_ids": dict(GROUP_IDS),
+        "config_hash": semantic_hash,
+    }
+    return config
+
+
+def config_hash(config: Mapping[str, Any]) -> str:
+    """Return a stable SHA-256 digest, excluding transient metadata."""
+
+    payload = deepcopy(dict(config))
+    payload.pop("_meta", None)
+    serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def load_new_study_config(path: str | Path, *, repo_root: str | Path | None = None) -> dict[str, Any]:
+    """Load the sole active study configuration and enforce the frozen contract."""
+
+    path = Path(path).resolve()
+    if not path.is_file():
+        raise NewStudyConfigError(f"Configuration does not exist: {path}")
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    root = Path(repo_root).resolve() if repo_root is not None else path.parent.parent.resolve()
+    return validate_new_study_config(loaded, repo_root=root)
+
+
+__all__ = [
+    "BRIDGE_STAGES",
+    "GROUP_IDS",
+    "NewStudyConfigError",
+    "REAL_GROUPS",
+    "config_hash",
+    "load_new_study_config",
+    "validate_new_study_config",
+]

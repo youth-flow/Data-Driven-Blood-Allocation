@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 
-ROOT_FILES = {"README.md", "CONTRIBUTING.md", "pyproject.toml", ".gitignore", ".gitattributes"}
+ROOT_FILES = {"README.md", "NEW_STUDY.md", "CONTRIBUTING.md", "pyproject.toml", ".gitignore", ".gitattributes"}
 PREFIXES = ("src/", "tests/", "configs/", "docs/", "数值实验方案/", ".github/workflows/")
 # Historical source prefixes are retained for auditing the existing root commit.
 MODEL_DIRS = (
@@ -47,6 +47,7 @@ SCRIPTS = {
     "scripts/check_git_privacy.py",
     "scripts/run_experiments.py",
     "scripts/run_mech_dgp.py",
+    "scripts/run_new_study.py",
     "scripts/run_synthetic_experiments.py",
     "scripts/run_v10_experiment.py",
 }

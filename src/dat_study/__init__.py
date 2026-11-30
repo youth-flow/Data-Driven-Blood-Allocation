@@ -1,1 +1,1 @@
-"""Local, reusable DAT numerical-study components."""
+"""Controlled theory, MECH pretraining, and frozen-2020 real experiments."""

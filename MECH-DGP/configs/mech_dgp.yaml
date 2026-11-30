@@ -45,9 +45,8 @@ mdcev:
   gumbel_scale: 1.0
   extra_day_shock: false
   inventory_enters_phi: false
-  candidate_interaction_ranks: [0, 1, 2]
-  rank_selection: daily_sample_BIC
-  effective_parameter_counts: [58, 96, 132]
+  interaction_rank: 2
+  effective_parameter_count: 132
   estimator: closed_form_bounded_mdcev_maximum_likelihood
 
 generation:

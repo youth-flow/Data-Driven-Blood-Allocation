@@ -126,7 +126,7 @@ def new_model(data, config):
 
 def fit_predict(data, config, recipe=None):
     if config["set_eto"]["distribution"] != "HurdleGamma":
-        raise ValueError("The S4 protocol fixes Set-ETO to HurdleGamma")
+        raise ValueError("The current P1 protocol fixes DeepSets-ETO to HurdleGamma")
     training, evaluation, validation, epochs = prepare_fit(data, config, recipe)
     model = new_model(data, config)
     result = fit_daily(model, "Set-ETO", training, data, config, epochs, validation)

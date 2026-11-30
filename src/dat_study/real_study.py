@@ -1,0 +1,525 @@
+"""Frozen-2020 P1/P2/P3 real-study orchestration."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from math import ceil
+from pathlib import Path
+import json
+
+import numpy as np
+import pandas as pd
+import torch
+
+from .config import load_config
+from .data import FoldData
+from .evaluation import evaluate, holm_adjust, paired_moving_block_bootstrap
+from .io import save_json, sha256
+from .training import fit_predict
+
+
+ROOT = Path(__file__).resolve().parents[2]
+GROUP_NAMES = {"comparison": "P1-comparison", "ablation": "P2-ablation", "information": "P3-information"}
+BASELINE_CONFIGS = {
+    "SAA": "SAA/SAA/configs/main.yaml",
+    "wSAA": "SAA/wSAA/configs/main.yaml",
+    "LQR": "QR/LQR/configs/main.yaml",
+    "GBQR": "QR/GBQR/configs/main.yaml",
+    "DeepQR": "QR/DeepQR/configs/main.yaml",
+    "Set-ETO": "ETO/Set-ETO/configs/main.yaml",
+}
+STOCHASTIC_BASELINES = {"wSAA", "DeepQR", "Set-ETO"}
+
+
+def _path(value):
+    path = Path(value)
+    return path.resolve() if path.is_absolute() else (ROOT / path).resolve()
+
+
+def _is_smoke_runtime(config):
+    return _path(config["output"]["root"]).name.lower() == "smoke"
+
+
+def _single_tau_target(config):
+    tau = float(config["decision"]["tau"])
+    target = float(config["decision"]["target_inventory"])
+    if not 0 < tau < 1 or target <= 0:
+        raise ValueError("The real study requires a valid fixed tau and target")
+    return tau, target
+
+
+def _validate_real_fold(config, data):
+    expected, split = config["data"], data.split
+    checks = {
+        "train_start": expected["train_start"],
+        "train_end": expected["train_end"],
+        "evaluation_start": expected["test_start"],
+        "evaluation_end": expected["test_end"],
+        "evaluation_role": "test",
+    }
+    for key, value in checks.items():
+        if str(split.get(key)) != str(value):
+            raise ValueError(f"Frozen real-data boundary mismatch for {key}")
+    if expected.get("training_protocol") != "fixed_steps_no_validation":
+        raise ValueError("The final 2020 test permits only fixed_steps_no_validation")
+    if len(data.order_num_cols) != int(expected["patient_dim"]):
+        raise ValueError("Patient feature dimension differs from the frozen study")
+    if len(data.day_cols) != int(expected["operational_day_dim"]):
+        raise ValueError("Operational-day dimension differs from the frozen study")
+    if int(expected.get("inventory_dim", 1)) != 1:
+        raise ValueError("Opening inventory must remain one separate coordinate")
+    groups = data.schema.get("information_groups", {})
+    required = {"day_context", "day_basic", "day_clinical", "order_basic_num", "order_basic_cat"}
+    if not required <= set(groups):
+        raise ValueError("The final fold has no complete L0-L3 contract")
+    if set(groups["day_context"] + groups["day_basic"] + groups["day_clinical"]) != set(data.day_cols):
+        raise ValueError("L0-L3 groups do not partition the 22 day features")
+    declared = config["groups"]["information_columns"]
+    if set(groups["day_context"]) != set(declared["calendar"] + declared["history"]):
+        raise ValueError("The fold and frozen config disagree on L0")
+    if set(groups["day_basic"]) != set(declared["volume_pressure"]):
+        raise ValueError("The fold and frozen config disagree on the L1 increment")
+    expected_clinical = set(declared["all_patient_summaries"]) - set(declared["volume_pressure"])
+    if set(groups["day_clinical"]) != expected_clinical:
+        raise ValueError("The fold and frozen config disagree on the L2 increment")
+
+
+def _comparison_spec(label):
+    canonical = {"DeepSets-ETO": "Set-ETO", "Set-Transformer-ETO": "DAT-Scratch"}.get(label, label)
+    if canonical in BASELINE_CONFIGS:
+        return {"kind": "baseline", "backend": canonical}
+    if canonical == "PTO-MECH":
+        return {"kind": "PTO-MECH"}
+    if canonical == "DAT-PT-LoRA":
+        return {"kind": "DAT", "transfer_mode": "lora", "ablation": "full", "information": "full"}
+    if canonical == "DAT-Scratch":
+        return {"kind": "DAT", "transfer_mode": "scratch", "ablation": "full", "information": "full"}
+    raise ValueError(f"Unknown P1 method {label}")
+
+
+def experiment_plan(config, group):
+    """Return the executable, frozen P1/P2/P3 cells."""
+    if group == "comparison":
+        return [{"label": label, **_comparison_spec(label)} for label in config["groups"]["comparison"]]
+    if group == "ablation":
+        mapping = {
+            "Full": ("lora", "full"),
+            "No-SA": ("lora", "no_self_attention"),
+            "No-State-Patient": ("lora", "no_day_query"),
+            "No-Cross": ("lora", "no_day_query"),
+            "Mean-Pool": ("lora", "mean_pool"),
+            "Sum-Pool": ("lora", "sum_pool"),
+            "DAT-Scratch": ("scratch", "full"),
+            "Synthetic-Only": ("synthetic_only", "full"),
+            "PT-Full-FT": ("full_finetune", "full"),
+            "PT-LoRA": ("lora", "full"),
+        }
+        cells = []
+        for label in config["groups"]["ablation"]:
+            if label not in mapping:
+                raise ValueError(f"Unknown P2 cell {label}")
+            mode, ablation = mapping[label]
+            cells.append(
+                {"label": label, "kind": "DAT", "transfer_mode": mode, "ablation": ablation, "information": "full"}
+            )
+        return cells
+    if group == "information":
+        levels = list(config["groups"]["information"])
+        if levels != ["L0", "L1", "L2", "L3"]:
+            raise ValueError("P3 must be the ordered nested sequence L0-L3")
+        return [
+            {"label": level, "kind": "DAT", "transfer_mode": "lora", "ablation": "full", "information": level}
+            for level in levels
+        ]
+    raise ValueError("Real group must be comparison, ablation, or information")
+
+
+def _fixed_steps(model_config, steps, train_days, batch_size=None):
+    selected = deepcopy(model_config)
+    training = selected["training"]
+    if batch_size is not None:
+        training["batch_size"] = int(batch_size)
+    if int(steps) > 0 and "batch_size" in training:
+        training["max_steps"] = int(steps)
+        per_epoch = ceil(int(train_days) / int(training["batch_size"]))
+        training["epochs"] = max(1, ceil(int(steps) / per_epoch))
+        training["patience"] = training["epochs"] + 1
+    return selected
+
+
+def _common_model_config(selected, config, data, seed):
+    tau, target = _single_tau_target(config)
+    selected = deepcopy(selected)
+    selected.update(seed=int(seed), taus=[tau], targets=[target])
+    selected["data_root"] = str(data.directory.parent)
+    selected["output_root"] = str(_path(config["output"]["root"]))
+    if "loss" in selected:
+        selected["loss"]["taus"] = [tau]
+    return selected
+
+
+def _dat_config(config, data, seed, cell, *, pretraining=False):
+    selected = load_config(_path(config["dat"]["config"]))
+    key = "synthetic_pretrain_steps" if pretraining else "fixed_real_steps"
+    steps = int(config["dat"].get(key, 16384 if pretraining else 2048))
+    selected = _fixed_steps(selected, steps, len(data.daily_split("train")), config["dat"].get("batch_size"))
+    selected = _common_model_config(selected, config, data, seed)
+    selected["ablation"] = cell.get("ablation", "full")
+    selected["information"] = cell.get("information", "full")
+    return selected
+
+
+def _transfer_settings(config, cell):
+    mode = cell["transfer_mode"]
+    settings = {"mode": mode}
+    if mode != "scratch":
+        variant = cell.get("ablation", "full")
+        checkpoint = _path(config["dat"]["pretrained_checkpoints"][variant])
+        if not checkpoint.is_file():
+            raise FileNotFoundError("Run bridge --stage pretrain first")
+        sidecar = checkpoint.with_suffix(checkpoint.suffix + ".json")
+        if not sidecar.is_file():
+            raise ValueError(f"Pretraining checkpoint has no provenance sidecar: {checkpoint}")
+        provenance = json.loads(sidecar.read_text(encoding="utf-8"))
+        expected_steps = 2 if _is_smoke_runtime(config) else int(config["dat"]["synthetic_pretrain_steps"])
+        if not (
+            provenance.get("complete")
+            and provenance.get("variant") == variant
+            and provenance.get("config_hash") == config.get("_meta", {}).get("config_hash")
+            and bool(provenance.get("smoke")) == _is_smoke_runtime(config)
+            and int(provenance.get("optimizer_steps", -1)) == expected_steps
+            and provenance.get("checkpoint_sha256") == sha256(checkpoint)
+        ):
+            raise ValueError(f"Pretraining checkpoint provenance mismatch: {checkpoint}")
+        settings.update(checkpoint=checkpoint, strict=True)
+    if mode == "lora":
+        lora = config["transfer"]["lora"]
+        settings.update(rank=int(lora["rank"]), alpha=float(lora["alpha"]))
+        if lora.get("target_modules"):
+            settings["target_modules"] = list(lora["target_modules"])
+    return settings
+
+
+def run_bridge_pretrain(config, smoke=False):
+    """Pretrain each P2 structure on the same MECH-DGP optimizer budget."""
+    if bool(smoke) != _is_smoke_runtime(config):
+        raise ValueError("Smoke pretraining must use the isolated smoke output namespace")
+    synthetic = FoldData(_path(config["mech"]["synthetic_root"]))
+    if synthetic.schema.get("schema_version") != "synthetic_mech_dgp_v1":
+        raise ValueError("DAT pretraining accepts only a MECH-DGP fold")
+    expected_train = 32 if smoke else int(config["mech"]["synthetic_pretrain_days"])
+    expected_eval = 8 if smoke else int(config["mech"]["synthetic_diagnostic_days"])
+    if len(synthetic.daily_split("train")) != expected_train or len(synthetic.daily_split("eval")) != expected_eval:
+        raise ValueError("MECH-DGP pretraining fold has unexpected train/diagnostic day counts")
+    generation = json.loads((synthetic.directory / "generation.json").read_text(encoding="utf-8"))
+    if not (
+        int(generation.get("n_train", -1)) == expected_train
+        and int(generation.get("n_test", -1)) == expected_eval
+        and int(generation.get("mdcev_rank", -1)) == 2
+        and float(generation.get("G", -1)) == _single_tau_target(config)[1]
+        and int(generation.get("patient_dimension", -1)) == int(config["data"]["patient_dim"])
+        and int(generation.get("day_dimension", -1))
+        == int(config["data"]["operational_day_dim"]) + int(config["data"]["inventory_dim"])
+    ):
+        raise ValueError("MECH-DGP generation provenance differs from the frozen pretraining contract")
+    from datransformer.trainer import fit_predict as fit_dat
+
+    outputs = {variant: _path(path) for variant, path in config["dat"]["pretrained_checkpoints"].items()}
+    existing = [str(path) for path in outputs.values() if path.exists()]
+    if existing:
+        raise ValueError(f"Pretraining checkpoints exist; refusing to overwrite: {existing}")
+    tau = _single_tau_target(config)[0]
+    fits = {}
+    for variant, output in outputs.items():
+        selected = _dat_config(
+            config,
+            synthetic,
+            int(config["seed"]),
+            {"ablation": variant, "information": "full"},
+            pretraining=True,
+        )
+        if smoke:
+            selected["training"].update(max_steps=2, epochs=1)
+        prediction, result, artifact = fit_dat(synthetic, selected)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(artifact, output)
+        fits[variant] = {
+            "checkpoint": str(output),
+            "checkpoint_sha256": sha256(output),
+            "optimizer_steps": int(result["scalar_fits"][str(tau)]["optimizer_steps"]),
+            "diagnostic_days": int(len(prediction)),
+        }
+        save_json(
+            output.with_suffix(output.suffix + ".json"),
+            {
+                "complete": True,
+                "variant": variant,
+                "smoke": bool(smoke),
+                "config_hash": config.get("_meta", {}).get("config_hash"),
+                "data_identity": synthetic.identity,
+                **fits[variant],
+            },
+        )
+    return {
+        "complete": True,
+        "role": "matched MECH-DGP synthetic pretraining",
+        "config_hash": config.get("_meta", {}).get("config_hash"),
+        "data_identity": synthetic.identity,
+        "fits": fits,
+        "smoke": bool(smoke),
+    }
+
+
+def _fit_cell(cell, config, data, seed, smoke):
+    if cell["kind"] == "baseline":
+        method = cell["backend"]
+        selected = load_config(ROOT / BASELINE_CONFIGS[method])
+        if method in STOCHASTIC_BASELINES:
+            selected = _fixed_steps(
+                selected, 2 if smoke else int(config["dat"]["fixed_real_steps"]), len(data.daily_split("train"))
+            )
+        selected = _common_model_config(selected, config, data, seed)
+        prediction, result, artifact = fit_predict(method, data, selected)
+        return prediction[:, 0], result, artifact
+    if cell["kind"] == "PTO-MECH":
+        from .pto_mech import predict_pto_mech
+
+        mech = config["mech"]
+        prediction = predict_pto_mech(
+            data,
+            _path(mech["calibration_artifact"]),
+            _path(mech["mdcev_artifact"]),
+            tau=_single_tau_target(config)[0],
+            draws=16 if smoke else int(mech.get("conditional_draws", 2048)),
+            chunk_paths=int(mech.get("conditional_chunk_paths", 256)),
+            seed=int(mech["seed"]),
+        )
+        return prediction[:, 0], {"mode": "fixed_conditional_monte_carlo"}, None
+    selected = _dat_config(config, data, seed, cell)
+    if smoke:
+        selected["training"].update(max_steps=2, epochs=1)
+    from datransformer.trainer import fit_transfer_predict
+
+    prediction, result, artifact = fit_transfer_predict(data, selected, _transfer_settings(config, cell))
+    return prediction[:, 0], result, artifact
+
+
+def _cell_cache_key(cell):
+    return tuple((key, json.dumps(value, sort_keys=True)) for key, value in sorted(cell.items()) if key != "label")
+
+
+def _seeds_for(cell, config):
+    stochastic = cell["kind"] == "DAT" or (cell["kind"] == "baseline" and cell["backend"] in STOCHASTIC_BASELINES)
+    return [int(seed) for seed in config["dat"]["seeds"]] if stochastic else [int(config["seed"])]
+
+
+def run_real_group(config, group, smoke=False, _shared_cache=None):
+    """Run P1, P2, P3, or all three on the untouched final-2020 fold."""
+    if bool(smoke) != _is_smoke_runtime(config):
+        raise ValueError("Smoke real experiments must use the isolated smoke output namespace")
+    if group == "all":
+        shared_cache = {} if _shared_cache is None else _shared_cache
+        return {name: str(run_real_group(config, name, smoke, shared_cache)) for name in GROUP_NAMES}
+    if group not in GROUP_NAMES:
+        raise ValueError("Real group must be comparison, ablation, information, or all")
+    data = FoldData(_path(config["data"]["processed_root"]) / config["data"]["fold"])
+    _validate_real_fold(config, data)
+    output = _path(config["output"]["root"]) / "real" / GROUP_NAMES[group]
+    if output.exists():
+        manifest_path = output / "manifest.json"
+        if manifest_path.is_file():
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if existing.get("complete") and existing.get("config_hash") == config.get("_meta", {}).get("config_hash"):
+                return output
+        raise ValueError(f"Incomplete or incompatible real-study output exists: {output}")
+    output.mkdir(parents=True)
+    plan = experiment_plan(config, group)
+    save_json(
+        output / "plan.json",
+        {
+            "group": group,
+            "cells": plan,
+            "smoke": bool(smoke),
+            "config_hash": config.get("_meta", {}).get("config_hash"),
+        },
+    )
+    predictions, seed_records = {}, []
+    cache = {} if _shared_cache is None else _shared_cache
+    for cell in plan:
+        key = _cell_cache_key(cell)
+        if key in cache:
+            predictions[cell["label"]] = cache[key]
+            seed_records.append({"method": cell["label"], "reused_from": cache[key]["source"]})
+            continue
+        values = []
+        cell_seeds = _seeds_for(cell, config)
+        for seed in cell_seeds:
+            prediction, training, artifact = _fit_cell(cell, config, data, seed, smoke)
+            if prediction.shape != (len(data.daily_split("eval")),):
+                raise ValueError("A method returned misaligned predictions")
+            values.append(prediction)
+            cell_dir = output / "fits" / cell["label"] / str(seed)
+            cell_dir.mkdir(parents=True)
+            save_json(cell_dir / "training.json", training)
+            if artifact is not None:
+                torch.save(artifact, cell_dir / "artifact.pt")
+            seed_records.append({"method": cell["label"], "seed": seed})
+        payload = {"values": np.vstack(values), "seeds": cell_seeds, "source": cell["label"]}
+        predictions[cell["label"]] = payload
+        cache[key] = payload
+    arrays = {name: value["values"] for name, value in predictions.items()}
+    daily = data.daily_split("eval").reset_index(drop=True)
+    quantile_columns = {"decision_day": daily.decision_day}
+    for method, payload in predictions.items():
+        for index, seed in enumerate(payload["seeds"]):
+            quantile_columns[f"{method}__seed_{seed}"] = payload["values"][index]
+    pd.DataFrame(quantile_columns).to_csv(output / "daily_quantiles.csv", index=False)
+    tau, target = _single_tau_target(config)
+    seed_metrics = []
+    for method, payload in predictions.items():
+        for seed, values in zip(payload["seeds"], payload["values"]):
+            row = evaluate(
+                values[:, None],
+                daily.D.to_numpy(),
+                daily.It.to_numpy(),
+                data.daily_split("train").D.to_numpy(),
+                [tau],
+                [target],
+            )[0]
+            seed_metrics.append(
+                {
+                    "method": method,
+                    "seed": seed,
+                    "MeanCost": row["MeanCost"],
+                    f"Coverage_{tau:g}": row["coverage"],
+                    f"SL_{target:g}": row["SL_G"],
+                    "Pinball": row["pinball"],
+                    "P_vs_SAA": row["P"],
+                    "mean_allocation": row["mean_q"],
+                    "zero_allocation_share": row["binding_share"],
+                    "test_days": row["days"],
+                }
+            )
+    seed_frame = pd.DataFrame(seed_metrics)
+    seed_frame.to_csv(output / "seed_metrics.csv", index=False)
+    metric_columns = [
+        "MeanCost",
+        f"Coverage_{tau:g}",
+        f"SL_{target:g}",
+        "Pinball",
+        "P_vs_SAA",
+        "mean_allocation",
+        "zero_allocation_share",
+    ]
+    summary = []
+    for method, frame in seed_frame.groupby("method", sort=False):
+        row = {"method": method, "seeds": len(frame), "test_days": int(frame["test_days"].iloc[0])}
+        for metric in metric_columns:
+            row[metric] = float(frame[metric].mean())
+            row[f"{metric}_seed_sd"] = float(frame[metric].std(ddof=1)) if len(frame) > 1 else 0.0
+        summary.append(row)
+    pd.DataFrame(summary).to_csv(output / "summary.csv", index=False)
+    reference = {"comparison": config["evaluation"]["primary_reference"], "ablation": "Full", "information": "L3"}[
+        group
+    ]
+    if reference not in arrays:
+        raise ValueError(f"Primary reference {reference} is absent from {group}")
+    bootstrap = config["evaluation"]["bootstrap"]
+    inference_arrays = {
+        method: values
+        for method, values in arrays.items()
+        if method == reference or predictions[method]["source"] == method
+    }
+    kwargs = dict(
+        predictions=inference_arrays,
+        reference=reference,
+        demand=daily.D.to_numpy(),
+        inventory=daily.It.to_numpy(),
+        training_demand=data.daily_split("train").D.to_numpy(),
+        tau=tau,
+        target=target,
+        replicates=100 if smoke else int(bootstrap["replicates"]),
+    )
+    inference = paired_moving_block_bootstrap(
+        **kwargs, block_days=int(bootstrap["block_days"]), seed=int(config["seed"])
+    )
+    robust = paired_moving_block_bootstrap(
+        **kwargs, block_days=int(bootstrap["robustness_block_days"]), seed=int(config["seed"]) + 1
+    )
+    pd.DataFrame(inference).to_csv(output / "paired_block_bootstrap_7d.csv", index=False)
+    pd.DataFrame(robust).to_csv(output / "paired_block_bootstrap_14d.csv", index=False)
+    if group == "information":
+        for block_days, suffix, block_seed in (
+            (int(bootstrap["block_days"]), "7d", int(config["seed"]) + 10),
+            (int(bootstrap["robustness_block_days"]), "14d", int(config["seed"]) + 11),
+        ):
+            increments = []
+            for lower, upper in (("L0", "L1"), ("L1", "L2"), ("L2", "L3")):
+                rows = paired_moving_block_bootstrap(
+                    {lower: arrays[lower], upper: arrays[upper]},
+                    lower,
+                    daily.D.to_numpy(),
+                    daily.It.to_numpy(),
+                    data.daily_split("train").D.to_numpy(),
+                    tau,
+                    target,
+                    replicates=100 if smoke else int(bootstrap["replicates"]),
+                    block_days=block_days,
+                    seed=block_seed,
+                )
+                for row in rows:
+                    row["contrast"] = f"{upper}-{lower}"
+                increments.extend(rows)
+            pd.DataFrame(holm_adjust(increments)).to_csv(
+                output / f"information_increment_bootstrap_{suffix}.csv", index=False
+            )
+    save_json(output / "seed_runs.json", seed_records)
+    manifest = {
+        "complete": True,
+        "group": group,
+        "name": GROUP_NAMES[group],
+        "config_hash": config.get("_meta", {}).get("config_hash"),
+        "data_identity": data.identity,
+        "evaluation_period": [config["data"]["test_start"], config["data"]["test_end"]],
+        "training_protocol": "fixed_steps_no_validation",
+        "metrics": ["MeanCost", f"Coverage_{tau:g}", f"SL_{target:g}", "Pinball", "P_vs_SAA"],
+        "forbidden_metrics": ["P_Oracle"],
+        "primary_reference": reference,
+        "artifacts": {
+            str(path.relative_to(output)): sha256(path)
+            for path in output.rglob("*")
+            if path.is_file() and path.name != "manifest.json"
+        },
+    }
+    save_json(output / "manifest.json", manifest)
+    return output
+
+
+def summarize_real_study(config, run):
+    """Return a compact summary for one completed P1/P2/P3 directory."""
+    requested = Path(run)
+    candidates = [requested, _path(config["output"]["root"]) / "real" / requested]
+    directory = next((path.resolve() for path in candidates if path.is_dir()), None)
+    if directory is None:
+        raise FileNotFoundError(f"No completed real-study run found for {run}")
+    if not (directory / "manifest.json").is_file():
+        children = [child for child in directory.iterdir() if (child / "manifest.json").is_file()]
+        return {"run": str(directory), "groups": [summarize_real_study(config, child) for child in children]}
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    summary = pd.read_csv(directory / "summary.csv")
+    result = {
+        "run": str(directory),
+        "group": manifest["group"],
+        "methods": summary["method"].tolist(),
+        "test_days": int(summary["test_days"].iloc[0]),
+        "summary": str(directory / "summary.csv"),
+        "bootstrap_7d": str(directory / "paired_block_bootstrap_7d.csv"),
+        "bootstrap_14d": str(directory / "paired_block_bootstrap_14d.csv"),
+    }
+    if manifest["group"] == "information":
+        result["information_increments_7d"] = str(directory / "information_increment_bootstrap_7d.csv")
+        result["information_increments_14d"] = str(directory / "information_increment_bootstrap_14d.csv")
+    return result
+
+
+__all__ = ["experiment_plan", "run_bridge_pretrain", "run_real_group", "summarize_real_study"]

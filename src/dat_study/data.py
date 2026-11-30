@@ -27,19 +27,7 @@ class FoldData:
     def __init__(self, directory):
         self.directory = Path(directory).resolve()
         self.schema = read_json(self.directory / "data_feature_schema.json")
-        if self.schema.get("schema_version") not in {
-            "morning_t_v1",
-            "synthetic_axid_v2",
-            "synthetic_axid_v3",
-            "synthetic_axid_axid_v3",
-            "synthetic_axid_axid_v4",
-            "synthetic_axid_dc_v6",
-            "synthetic_axid_dc_v7",
-            "synthetic_axid_dc_v7_final",
-            "synthetic_axid_dc_v8",
-            "synthetic_axid_dc_v10",
-            "synthetic_mech_dgp_v1",
-        }:
+        if self.schema.get("schema_version") not in {"morning_t_v1", "synthetic_mech_dgp_v1"}:
             raise ValueError("Unsupported data contract")
         manifest = read_json(self.directory / "manifest.json")
         if not manifest.get("complete"):
@@ -50,24 +38,7 @@ class FoldData:
         self.identity = sha256(self.directory / "manifest.json")
         self.split = read_json(self.directory / "split_manifest.json")
         self.state = read_json(self.directory / "preprocessing_state.json")
-        # The synthetic protocol fixes X=(c1,c2,I,N/M,sum u/M,sum v/M,mean r,mean r^2).
-        # Real-derived folds retain the historical layout with inventory appended last.
-        self.inventory_position = (
-            2
-            if self.schema.get("schema_version")
-            in {
-                "synthetic_axid_v2",
-                "synthetic_axid_v3",
-                "synthetic_axid_axid_v3",
-                "synthetic_axid_axid_v4",
-                "synthetic_axid_dc_v6",
-                "synthetic_axid_dc_v7",
-                "synthetic_axid_dc_v7_final",
-                "synthetic_axid_dc_v8",
-                "synthetic_axid_dc_v10",
-            }
-            else "end"
-        )
+        self.inventory_position = "end"
         if (
             self.schema.get("schema_version") != "synthetic_mech_dgp_v1"
             and self.state["feature_fit_end"] != self.split["train_end"]
@@ -77,6 +48,32 @@ class FoldData:
         self.order_num_cols = self.schema["order_num_cols"]
         self.order_cat_cols = self.schema["order_cat_cols"]
         self.day_cols = self.schema["day_feature_cols"]
+        if self.schema.get("schema_version") == "morning_t_v1" and "information_groups" not in self.schema:
+            # Older derived folds remain immutable.  The grouping is a pure
+            # view over the named columns, so it can be reconstructed without
+            # touching the privacy-sensitive processed artifacts.
+            calendar = ["dow_sin", "dow_cos", "doy_sin", "doy_cos", "is_weekend"]
+            history = [
+                "past_D_lag1",
+                "past_D_roll7_mean",
+                "past_D_roll7_std",
+                "past_D_lag7",
+                "past_D_new_lag1",
+                "past_D_new_roll7_mean",
+                "past_new_applications_count_lag1",
+                "past_new_applications_count_roll7_mean",
+            ]
+            volume = ["n_orders", "request_use_sum", "request_reserve_sum"]
+            required = set(calendar + history + volume)
+            if not required <= set(self.day_cols):
+                raise ValueError("morning_t_v1 fold is missing the fixed L0/L1 information columns")
+            self.schema["information_groups"] = {
+                "day_context": calendar + history,
+                "day_basic": volume,
+                "day_clinical": [c for c in self.day_cols if c not in required],
+                "order_basic_num": list(self.order_num_cols),
+                "order_basic_cat": list(self.order_cat_cols),
+            }
         inputs = set(self.order_num_cols + self.order_cat_cols + self.day_cols)
         forbidden = set(self.schema["excluded_from_model_inputs"]) | {
             "D",
@@ -93,7 +90,7 @@ class FoldData:
             raise ValueError("Diagnostic or outcome fields cannot be model inputs")
         integer_days = bool(self.schema.get("integer_decision_day", False))
         self.compact_format = self.schema.get("compact_format")
-        if self.compact_format in {"axid_v10_csr_v1", "mech_dgp_csr_v1"}:
+        if self.compact_format == "mech_dgp_csr_v1":
             files = self.schema.get("compact_files", {})
             self._compact_paths = {
                 "daily": self.directory / files.get("daily", "daily.npz"),
@@ -105,7 +102,7 @@ class FoldData:
             self.daily = pd.DataFrame({name: archive[name] for name in archive.files})
             archive.close()
             if "split" not in self.daily:
-                raise ValueError("Compact v10 daily arrays omit the split field")
+                raise ValueError("Compact MECH-DGP arrays omit the split field")
             if np.issubdtype(self.daily["split"].dtype, np.number):
                 self.daily["split"] = self.daily["split"].map({0: "train", 1: self.eval_role})
             self.daily["_compact_index"] = np.arange(len(self.daily), dtype=np.int64)
@@ -127,7 +124,7 @@ class FoldData:
                 or self._compact_offsets.shape != (len(self.daily) + 1,)
                 or int(self._compact_offsets[-1]) != len(self._compact_patients)
             ):
-                raise ValueError("Invalid compact v10 patient arrays")
+                raise ValueError("Invalid compact MECH-DGP patient arrays")
             self.orders = None
         elif integer_days:
             self.daily = pd.read_csv(self.directory / "daily_features.csv")
@@ -136,7 +133,7 @@ class FoldData:
                 self.directory / "daily_features.csv",
                 parse_dates=["decision_day", "target_day", "snapshot_day", "information_cutoff"],
             )
-        if self.compact_format not in {"axid_v10_csr_v1", "mech_dgp_csr_v1"}:
+        if self.compact_format != "mech_dgp_csr_v1":
             columns = list(
                 dict.fromkeys(
                     [
@@ -197,7 +194,7 @@ class FoldData:
         if self.orders is None:
             patients, labels, offsets, days = self.patient_arrays(split)
             if len(patients) > 1_000_000:
-                raise RuntimeError("Compact v10 patient rows must be consumed through patient_arrays, not a DataFrame")
+                raise RuntimeError("Compact MECH-DGP rows must be consumed through patient_arrays, not a DataFrame")
             counts = np.diff(offsets)
             return pd.DataFrame(
                 {
@@ -212,7 +209,7 @@ class FoldData:
 
     def patient_arrays(self, split):
         """Return visible-patient arrays, labels, split-local CSR offsets, and day ids."""
-        if self.compact_format not in {"axid_v10_csr_v1", "mech_dgp_csr_v1"}:
+        if self.compact_format != "mech_dgp_csr_v1":
             frame = self.order_split(split)
             daily = self.daily_split(split)
             groups = frame.groupby("decision_day", sort=False).size().reindex(daily.decision_day, fill_value=0)
@@ -256,13 +253,9 @@ class FoldData:
         )
 
     def day_matrix(self, daily):
-        """Model input X; inventory is inserted at position 3 for synthetic data."""
+        """Return the fixed day-state vector with opening inventory last."""
         base = self.day_scaler.transform(daily)
         inventory = self.inventory_scaler.transform(daily)
-        if self.inventory_position == 2:
-            if base.shape[1] != len(self.day_cols):
-                raise ValueError("Synthetic X contract requires one non-inventory coordinate per day column")
-            return np.column_stack([base[:, :2], inventory, base[:, 2:]])
         return np.column_stack([base, inventory])
 
     def context(self, daily):
@@ -319,7 +312,7 @@ class FoldData:
 class DailySets(Dataset):
     def __init__(self, data, split):
         selected_daily = data.daily_split(split).reset_index(drop=True)
-        if data.compact_format in {"axid_v10_csr_v1", "mech_dgp_csr_v1"}:
+        if data.compact_format == "mech_dgp_csr_v1":
             # Tabular baselines consume the same DailySets.daily object and need
             # the authorized day/Psi columns; workers only read these arrays.
             self.daily = selected_daily.copy()

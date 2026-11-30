@@ -91,15 +91,6 @@ def test_script_runs_alone_and_refuses_existing_output(tmp_path):
     assert not (data_dir / "申请表明细.csv").exists()
 
 
-def test_root_cli_delegates_to_the_standalone_script(tmp_path):
-    from dat_study.cli import main
-
-    output = tmp_path / "already_exists"
-    output.mkdir()
-    with unittest.TestCase().assertRaisesRegex(ValueError, "Output already exists"):
-        main(["preprocess", "--data-root", str(tmp_path), "--output", str(output)])
-
-
 def request(case, application, issue=None, amount=None, cancel=None, **changes):
     """One synthetic O red-cell request, with realistic source column names."""
     row = {
