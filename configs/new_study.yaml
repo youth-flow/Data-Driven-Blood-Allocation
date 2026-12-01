@@ -40,9 +40,12 @@ mech:
   rank: 2
   error_scale: estimated_mle
   day_shock: normal_estimated_mle
-  gauss_hermite_nodes: 101
+  gauss_hermite_nodes: 301
+  phi_day_dim: 23
+  inventory_enters_phi: true
   calibration_artifact: outputs/new/artifacts/mech_calibration.json
-  mdcev_artifact: outputs/new/artifacts/mech_mdcev_rank2_sigma_tau_gh101_mle.npz
+  warm_start_artifact: outputs/new/artifacts/mech_mdcev_rank2_sigma_tau_gh101_mle.npz
+  mdcev_artifact: outputs/new/artifacts/mech_mdcev_rank2_inventory_sigma_tau_gh301_mle.npz
   synthetic_root: outputs/new/artifacts/mech_pretraining
   synthetic_pretrain_days: 262144
   synthetic_diagnostic_days: 4096
@@ -50,10 +53,13 @@ mech:
   conditional_chunk_paths: 256
   seed: 2026111401
   fit:
-    starts: 3
-    adam_steps: 400
-    lbfgs_steps: 200
-    learning_rate: 0.02
+    starts: 1
+    warm_start_feature_steps: 100
+    warm_start_feature_learning_rate: 0.005
+    adam_steps: 1000
+    lbfgs_steps: 1200
+    lbfgs_rounds: 4
+    learning_rate: 0.0005
     gradient_tolerance: 0.001
 
 dat:

@@ -9,12 +9,15 @@ import axid_synthetic.generator_mech as generator_mech
 from axid_synthetic.generator_mech import MECHDGP, MECHMDCEVFit
 from axid_synthetic.mdcev_ech import (
     GAUSS_HERMITE_NODES,
+    OPERATIONAL_DAY_DIM,
     BoundedMDCEV,
     PackedMDCEVData,
+    RankFit,
     allocate_bounded_mdcev,
     draw_centered_gumbel,
     draw_day_shock,
     effective_parameter_count,
+    fit_bounded_mdcev_rank,
 )
 from axid_synthetic.mech_calibration import (
     HISTORY_FEATURES,
@@ -32,8 +35,81 @@ from dat_study.data import DailySets, FoldData
 from dat_study.tabular import PsiFeatures
 
 
+def _legacy_log_gumbel_survival(z):
+    """Pre-aggregation cap contribution retained as a test-only reference."""
+
+    result = torch.empty_like(z)
+    near_one = z < -20.0
+    result[near_one] = 0.0
+    asymptotic = z > 20.0
+    result[asymptotic] = -z[asymptotic]
+    regular = ~(near_one | asymptotic)
+    if bool(regular.any()):
+        tail_argument = torch.exp(-z[regular])
+        result[regular] = torch.log(-torch.expm1(-tail_argument))
+    return result
+
+
+def _legacy_direct_conditional_daily(model, data, shock_nodes, *, target=280.0, cap=20.0, tolerance=1e-8):
+    """Original direct ``nodes x patients`` likelihood for regression tests."""
+
+    shock_nodes = torch.as_tensor(shock_nodes, dtype=data.patient.dtype, device=data.patient.device).reshape(-1)
+    counts = data.offsets[1:] - data.offsets[:-1]
+    day_index = torch.repeat_interleave(torch.arange(data.n_days, device=data.patient.device), counts)
+    daily_demand = data.y.new_zeros(data.n_days).scatter_add(0, day_index, data.y)
+    remainder = data.inventory - daily_demand
+    shadow_price = float(target) / remainder
+
+    row_day = data.day[day_index]
+    log_gamma, v = model.log_parameters(data.patient, row_day)
+    log_y = torch.where(data.y > 0, torch.log(data.y), -torch.inf)
+    log_gamma_plus_y = torch.logaddexp(log_gamma, log_y)
+    e = torch.log(shadow_price[day_index]) + log_gamma_plus_y - log_gamma - v
+    scale = model.gumbel_scale
+    log_scale = torch.log(scale)
+    z = (e.unsqueeze(0) - shock_nodes.unsqueeze(1)) / scale + float(np.euler_gamma)
+    at_cap = data.y >= cap - tolerance
+    zero = data.y <= tolerance
+    interior = ~(zero | at_cap)
+
+    row_contribution = torch.empty_like(z)
+    not_cap = ~at_cap
+    if bool(not_cap.any()):
+        ordinary_z = z[:, not_cap]
+        is_interior = interior[not_cap].to(z.dtype).unsqueeze(0)
+        row_contribution[:, not_cap] = (
+            -torch.exp(-ordinary_z) - is_interior * ordinary_z - is_interior * log_scale
+        )
+    if bool(at_cap.any()):
+        row_contribution[:, at_cap] = _legacy_log_gumbel_survival(z[:, at_cap])
+    daily_rows = z.new_zeros((len(shock_nodes), data.n_days))
+    daily_rows.scatter_add_(1, day_index.unsqueeze(0).expand(len(shock_nodes), -1), row_contribution)
+
+    jacobians = []
+    for day in range(data.n_days):
+        terms = log_gamma_plus_y[interior & (day_index == day)]
+        if terms.numel():
+            jacobians.append(-terms.sum() + torch.nn.functional.softplus(torch.logsumexp(terms, 0) - torch.log(remainder[day])))
+        else:
+            jacobians.append(log_gamma_plus_y.new_zeros(()))
+    return daily_rows + torch.stack(jacobians).unsqueeze(0)
+
+
+def _legacy_direct_marginal_daily(model, data, *, quadrature_nodes=GAUSS_HERMITE_NODES):
+    nodes_array, weights_array = np.polynomial.hermite.hermgauss(int(quadrature_nodes))
+    nodes = torch.as_tensor(nodes_array, dtype=data.patient.dtype, device=data.patient.device)
+    log_weights = torch.as_tensor(
+        np.log(weights_array) - 0.5 * np.log(np.pi),
+        dtype=data.patient.dtype,
+        device=data.patient.device,
+    )
+    shock_nodes = np.sqrt(2.0) * model.day_shock_scale * nodes
+    conditional = _legacy_direct_conditional_daily(model, data, shock_nodes)
+    return torch.logsumexp(conditional + log_weights.unsqueeze(1), dim=0)
+
+
 def test_bic_parameter_counts_are_identified_not_factor_coordinates():
-    assert [effective_parameter_count(rank) for rank in (0, 1, 2)] == [60, 98, 134]
+    assert [effective_parameter_count(rank) for rank in (0, 1, 2)] == [61, 100, 137]
 
 
 def test_calendar_is_derived_from_a_generic_day_without_absolute_year():
@@ -59,9 +135,55 @@ def test_bounded_allocator_resource_cap_kkt_and_empty_set():
     assert empty.size == 0 and empty_remainder == 300.0 and empty_shadow == 280 / 300
 
 
+def test_inventory_phi_dimension_warm_start_copies_old_state_and_zero_initializes_new_coordinates():
+    old = BoundedMDCEV(day_dim=22, rank=2)
+    old.set_gumbel_scale(0.37)
+    old.set_day_shock_scale(0.42)
+    with torch.no_grad():
+        old.phi_day.copy_(torch.arange(22, dtype=torch.float64))
+        old.interaction_day.copy_(torch.arange(44, dtype=torch.float64).reshape(22, 2))
+    warm = RankFit(
+        rank=2,
+        log_likelihood=0.0,
+        bic=0.0,
+        effective_parameters=134,
+        allocated_parameters=138,
+        gumbel_scale=0.37,
+        gumbel_scale_near_boundary=False,
+        day_shock_scale=0.42,
+        day_shock_scale_near_zero=False,
+        day_shock_scale_near_upper_boundary=False,
+        gradient_inf=0.0,
+        state_dict={name: value.detach().clone() for name, value in old.state_dict().items()},
+        converged=True,
+    )
+    data = PackedMDCEVData.from_arrays(
+        np.zeros((3, 17)),
+        np.zeros((1, 23)),
+        [0.0, 2.0, 20.0],
+        [50.0],
+        [0, 3],
+    )
+    fitted = fit_bounded_mdcev_rank(
+        data,
+        2,
+        warm_start=warm,
+        starts=1,
+        adam_steps=0,
+        lbfgs_steps=0,
+        gradient_tolerance=np.inf,
+    )
+    np.testing.assert_array_equal(fitted.state_dict["phi_day"][:22], old.phi_day.detach())
+    np.testing.assert_array_equal(fitted.state_dict["interaction_day"][:22], old.interaction_day.detach())
+    assert float(fitted.state_dict["phi_day"][22]) == 0.0
+    np.testing.assert_array_equal(fitted.state_dict["interaction_day"][22], np.zeros(2))
+    np.testing.assert_allclose(fitted.gumbel_scale, 0.37, rtol=1e-12)
+    np.testing.assert_allclose(fitted.day_shock_scale, 0.42, rtol=1e-12)
+
+
 def test_bounded_likelihood_handles_zero_interior_and_cap_with_finite_gradient():
     patient = np.zeros((3, 17))
-    day = np.zeros((1, 22))
+    day = np.zeros((1, OPERATIONAL_DAY_DIM))
     y = np.array([0.0, 2.0, 20.0])
     data = PackedMDCEVData.from_arrays(patient, day, y, [50.0], [0, 3])
     model = BoundedMDCEV(rank=2)
@@ -82,9 +204,64 @@ def test_bounded_likelihood_handles_zero_interior_and_cap_with_finite_gradient()
     assert all(parameter.grad is None or torch.isfinite(parameter.grad).all() for parameter in model.parameters())
 
 
+def test_day_aggregated_likelihood_matches_legacy_values_and_all_gradients():
+    rng = np.random.default_rng(20261130)
+    data = PackedMDCEVData.from_arrays(
+        rng.normal(size=(12, 17)),
+        rng.normal(size=(4, OPERATIONAL_DAY_DIM)),
+        [0.0, 1.5, 20.0, 3.0, 2.0, 0.0, 4.5, 20.0, 0.0, 20.0, 2.5, 5.0],
+        [70.0, 75.0, 60.0, 90.0],
+        [0, 4, 8, 8, 12],
+    )
+    model = BoundedMDCEV(rank=2, dtype=torch.float64)
+    model.reset_parameters(seed=2718, scale=0.08)
+    model.set_gumbel_scale(0.47)
+    model.set_day_shock_scale(0.31)
+    shock_nodes = torch.tensor([-0.43, 0.0, 0.57], dtype=torch.float64)
+
+    aggregated_conditional = model._conditional_daily_log_likelihood(data, shock_nodes)
+    aggregated_marginal = model.log_likelihood(data, reduction="none")
+    aggregated_objective = aggregated_conditional.sum() + aggregated_marginal.sum()
+    parameters = tuple(model.parameters())
+    aggregated_gradients = torch.autograd.grad(aggregated_objective, parameters)
+
+    legacy_conditional = _legacy_direct_conditional_daily(model, data, shock_nodes)
+    legacy_marginal = _legacy_direct_marginal_daily(model, data)
+    legacy_objective = legacy_conditional.sum() + legacy_marginal.sum()
+    legacy_gradients = torch.autograd.grad(legacy_objective, parameters)
+
+    assert aggregated_conditional.dtype == legacy_conditional.dtype == torch.float64
+    assert aggregated_marginal.dtype == legacy_marginal.dtype == torch.float64
+    torch.testing.assert_close(aggregated_conditional, legacy_conditional, rtol=2e-12, atol=2e-12)
+    torch.testing.assert_close(aggregated_marginal, legacy_marginal, rtol=2e-12, atol=2e-12)
+    for (name, _), aggregated_gradient, legacy_gradient in zip(
+        model.named_parameters(),
+        aggregated_gradients,
+        legacy_gradients,
+        strict=True,
+    ):
+        assert aggregated_gradient.dtype == legacy_gradient.dtype == torch.float64, name
+        torch.testing.assert_close(aggregated_gradient, legacy_gradient, rtol=2e-10, atol=2e-10, msg=name)
+
+
+def test_m1_day_state_and_inventory_affect_phi_but_not_gamma():
+    model = BoundedMDCEV(rank=2, dtype=torch.float64)
+    model.reset_parameters(seed=73, scale=0.05)
+    patient = torch.linspace(-1.0, 1.0, 85, dtype=torch.float64).reshape(5, 17)
+    baseline = torch.zeros(23, dtype=torch.float64)
+    changed = baseline.clone()
+    changed[[4, 17, 22]] = torch.tensor([1.0, -0.6, 1.4], dtype=torch.float64)
+
+    gamma_baseline, phi_baseline = model.log_parameters(patient, baseline)
+    gamma_changed, phi_changed = model.log_parameters(patient, changed)
+
+    torch.testing.assert_close(gamma_baseline, gamma_changed, rtol=0.0, atol=0.0)
+    assert not torch.allclose(phi_baseline, phi_changed)
+
+
 def test_bounded_likelihood_uses_estimated_nonunit_gumbel_scale():
     patient = np.zeros((3, 17))
-    day = np.zeros((1, 22))
+    day = np.zeros((1, OPERATIONAL_DAY_DIM))
     y = np.array([0.0, 2.0, 20.0])
     data = PackedMDCEVData.from_arrays(patient, day, y, [50.0], [0, 3])
     model = BoundedMDCEV(rank=2)
@@ -109,7 +286,7 @@ def test_bounded_likelihood_uses_estimated_nonunit_gumbel_scale():
 
 def test_shared_day_shock_marginal_likelihood_matches_independent_integration():
     patient = np.zeros((3, 17))
-    day = np.zeros((1, 22))
+    day = np.zeros((1, OPERATIONAL_DAY_DIM))
     y = np.array([0.0, 2.0, 20.0])
     data = PackedMDCEVData.from_arrays(patient, day, y, [50.0], [0, 3])
     model = BoundedMDCEV(rank=0)
@@ -145,7 +322,13 @@ def test_shared_day_shock_marginal_likelihood_matches_independent_integration():
 
 
 def test_near_zero_day_shock_recovers_conditional_likelihood():
-    data = PackedMDCEVData.from_arrays(np.zeros((3, 17)), np.zeros((1, 22)), [0.0, 2.0, 20.0], [50.0], [0, 3])
+    data = PackedMDCEVData.from_arrays(
+        np.zeros((3, 17)),
+        np.zeros((1, OPERATIONAL_DAY_DIM)),
+        [0.0, 2.0, 20.0],
+        [50.0],
+        [0, 3],
+    )
     model = BoundedMDCEV(rank=0)
     model.set_day_shock_scale(1.01e-4)
     conditional = model.conditional_log_likelihood(data, day_shock=0.0)
@@ -159,7 +342,7 @@ def test_formal_quadrature_is_accurate_at_realistic_daily_cardinality():
     y[:20] = np.tile([1.0, 2.0, 3.0, 4.0], 5)
     data = PackedMDCEVData.from_arrays(
         np.zeros((n_patients, 17)),
-        np.zeros((1, 22)),
+        np.zeros((1, OPERATIONAL_DAY_DIM)),
         y,
         [500.0],
         [0, n_patients],
@@ -209,7 +392,13 @@ def test_day_shock_draw_respects_normal_scale_and_mean():
 
 
 def test_cap_survival_and_gamma_algebra_remain_stable_at_extreme_predictors():
-    data = PackedMDCEVData.from_arrays(np.zeros((1, 17)), np.zeros((1, 22)), [20.0], [50.0], [0, 1])
+    data = PackedMDCEVData.from_arrays(
+        np.zeros((1, 17)),
+        np.zeros((1, OPERATIONAL_DAY_DIM)),
+        [20.0],
+        [50.0],
+        [0, 1],
+    )
     for phi_intercept in (-1000.0, 1000.0):
         model = BoundedMDCEV(rank=0)
         with torch.no_grad():
@@ -342,6 +531,17 @@ def _toy_calibration():
     )
 
 
+def test_mdcev_day_standardization_appends_inventory_without_changing_raw_units():
+    calibration = _toy_calibration()
+    operational = np.vstack([np.zeros(22), np.ones(22)])
+    raw_inventory = np.array([300.0, 315.0])
+    standardized = calibration.standardize_mdcev_day(operational, raw_inventory)
+    assert standardized.shape == (2, 23)
+    np.testing.assert_array_equal(standardized[:, :22], operational)
+    np.testing.assert_allclose(standardized[:, -1], [0.0, 1.0])
+    np.testing.assert_array_equal(raw_inventory, [300.0, 315.0])
+
+
 def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path, monkeypatch):
     calibration = _toy_calibration()
     calibration_path = tmp_path / "calibration.json"
@@ -363,6 +563,7 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
     fit_path = tmp_path / "mdcev_fit.npz"
     fit.save(fit_path)
     fit = MECHMDCEVFit.load(fit_path)
+    assert fit.phi_day_dimension == 23
     np.testing.assert_allclose(fit.gumbel_scale, 0.37, rtol=1e-12)
     assert fit.gumbel_scale_mode == "estimated_mle"
     np.testing.assert_allclose(fit.day_shock_scale, 0.42, rtol=1e-12)
@@ -429,7 +630,9 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
     np.testing.assert_allclose(manifest["day_shock_scale"], 0.42, rtol=1e-12)
     np.testing.assert_allclose(manifest["day_shock_variance"], 0.42**2, rtol=1e-12)
     assert manifest["day_shock_scale_mode"] == "normal_estimated_mle"
-    assert manifest["gauss_hermite_nodes"] == GAUSS_HERMITE_NODES == 101
+    assert manifest["gauss_hermite_nodes"] == GAUSS_HERMITE_NODES == 301
+    assert manifest["phi_day_dim"] == 23
+    assert manifest["inventory_enters_phi"] is True
     assert captured_scales and set(np.round(captured_scales, 12)) == {0.37}
     assert captured_day_scales and set(np.round(captured_day_scales, 12)) == {0.42}
     schema = json.loads((output / "data_feature_schema.json").read_text(encoding="utf-8"))
@@ -441,6 +644,8 @@ def test_one_shared_day_shock_is_repeated_within_each_conditional_path(monkeypat
     model = BoundedMDCEV(rank=0)
     model.set_gumbel_scale(0.37)
     model.set_day_shock_scale(0.40)
+    with torch.no_grad():
+        model.phi_day[-1] = 1.0
     fit = MECHMDCEVFit(
         0,
         {k: v.detach().numpy() for k, v in model.state_dict().items()},
@@ -471,7 +676,7 @@ def test_one_shared_day_shock_is_repeated_within_each_conditional_path(monkeypat
     captured = []
 
     def capture_allocation(gamma, phi, counts, inventory, **kwargs):
-        captured.append((np.asarray(phi).copy(), np.asarray(counts).copy()))
+        captured.append((np.asarray(phi).copy(), np.asarray(counts).copy(), np.asarray(inventory).copy()))
         return original_allocate(gamma, phi, counts, inventory, **kwargs)
 
     requested_day_shocks.clear()
@@ -480,7 +685,8 @@ def test_one_shared_day_shock_is_repeated_within_each_conditional_path(monkeypat
     dgp.simulate_conditional_demand(existing, np.zeros(22), 300.0, draws=4, seed=19, chunk_paths=4)
     assert requested_day_shocks == [(4, 0.40)]
     assert len(captured) == 1
-    phi, counts = captured[0]
+    phi, counts, raw_inventory = captured[0]
+    np.testing.assert_array_equal(raw_inventory, np.full(4, 300.0))
     offsets = np.r_[0, np.cumsum(counts)]
     existing_log_phi = []
     for path in range(4):
@@ -489,10 +695,18 @@ def test_one_shared_day_shock_is_repeated_within_each_conditional_path(monkeypat
         existing_log_phi.append(values[0])
     np.testing.assert_allclose(np.diff(existing_log_phi), np.ones(3), atol=1e-12)
 
+    requested_day_shocks.clear()
+    dgp.simulate_conditional_demand(existing, np.zeros(22), 315.0, draws=4, seed=19, chunk_paths=4)
+    assert requested_day_shocks == [(4, 0.40)]
+    phi_high_inventory, counts_high_inventory, raw_high_inventory = captured[1]
+    np.testing.assert_array_equal(counts_high_inventory, counts)
+    np.testing.assert_array_equal(raw_high_inventory, np.full(4, 315.0))
+    np.testing.assert_allclose(phi_high_inventory, np.e * phi, rtol=1e-12)
+
 
 def test_fixed_unit_legacy_mdcev_fit_without_scale_coordinate_still_loads(tmp_path):
     calibration = _toy_calibration()
-    model = BoundedMDCEV(rank=0)
+    model = BoundedMDCEV(day_dim=22, rank=0)
     state = {
         k: v.detach().numpy()
         for k, v in model.state_dict().items()
@@ -502,6 +716,7 @@ def test_fixed_unit_legacy_mdcev_fit_without_scale_coordinate_still_loads(tmp_pa
     path = tmp_path / "legacy_fit.npz"
     legacy.save(path)
     restored = MECHMDCEVFit.load(path)
+    assert restored.phi_day_dimension == 22
     assert restored.gumbel_scale == 1.0
     assert restored.gumbel_scale_mode == "fixed_unit"
     assert restored.day_shock_scale == 0.0

@@ -224,7 +224,10 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
             "error_scale",
             "day_shock",
             "gauss_hermite_nodes",
+            "phi_day_dim",
+            "inventory_enters_phi",
             "calibration_artifact",
+            "warm_start_artifact",
             "mdcev_artifact",
             "synthetic_root",
             "synthetic_pretrain_days",
@@ -242,10 +245,14 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         raise NewStudyConfigError("MDCEV rank is frozen at 2")
     if mech["error_scale"] != "estimated_mle":
         raise NewStudyConfigError("MDCEV Gumbel error scale must be estimated by maximum likelihood")
-    if mech["day_shock"] != "normal_estimated_mle" or int(mech["gauss_hermite_nodes"]) != 101:
-        raise NewStudyConfigError("MDCEV must estimate a mean-zero Normal day shock with 101-node quadrature")
-    if Path(str(mech["mdcev_artifact"])).name != "mech_mdcev_rank2_sigma_tau_gh101_mle.npz":
-        raise NewStudyConfigError("MDCEV must use the jointly estimated sigma-tau artifact path")
+    if mech["day_shock"] != "normal_estimated_mle" or int(mech["gauss_hermite_nodes"]) != 301:
+        raise NewStudyConfigError("MDCEV must estimate a mean-zero Normal day shock with 301-node quadrature")
+    if int(mech["phi_day_dim"]) != 23 or mech["inventory_enters_phi"] is not True:
+        raise NewStudyConfigError("MDCEV phi-day state must use all 23 standardized features including inventory")
+    if Path(str(mech["warm_start_artifact"])).name != "mech_mdcev_rank2_sigma_tau_gh101_mle.npz":
+        raise NewStudyConfigError("MDCEV inventory refinement must use the converged 22-dimensional warm start")
+    if Path(str(mech["mdcev_artifact"])).name != "mech_mdcev_rank2_inventory_sigma_tau_gh301_mle.npz":
+        raise NewStudyConfigError("MDCEV must use the inventory-augmented sigma-tau artifact path")
     if (int(mech["synthetic_pretrain_days"]), int(mech["synthetic_diagnostic_days"])) != (262144, 4096):
         raise NewStudyConfigError("MECH pretraining uses 262144 training days and 4096 diagnostic days")
     if int(mech["conditional_draws"]) != 2048 or int(mech["conditional_chunk_paths"]) != 256:
@@ -377,6 +384,7 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     path_keys = {
         ("data", "processed_root"),
         ("mech", "calibration_artifact"),
+        ("mech", "warm_start_artifact"),
         ("mech", "mdcev_artifact"),
         ("mech", "synthetic_root"),
         ("dat", "config"),

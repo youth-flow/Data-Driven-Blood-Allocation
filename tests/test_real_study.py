@@ -1,7 +1,10 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
+import dat_study.real_study as real_study
 from dat_study.evaluation import circular_moving_block_indices, paired_moving_block_bootstrap
 from dat_study.new_study_config import load_new_study_config
 from dat_study.real_study import experiment_plan
@@ -22,6 +25,39 @@ def test_frozen_p1_p2_p3_plans_are_executable():
     assert next(cell for cell in p2 if cell["label"] == "DAT")["transfer_mode"] == "lora"
     assert next(cell for cell in p2 if cell["label"] == "No-State-Patient")["ablation"] == "no_day_query"
     assert [(cell["label"], cell["information"]) for cell in p3] == [(f"L{i}", f"L{i}") for i in range(4)]
+
+
+def test_real_study_provenance_requires_inventory_augmented_phi(monkeypatch, tmp_path):
+    artifact = tmp_path / "mdcev.npz"
+    artifact.write_bytes(b"test artifact")
+    config = {
+        "mech": {
+            "mdcev_artifact": str(artifact),
+            "error_scale": "estimated_mle",
+            "day_shock": "normal_estimated_mle",
+            "inventory_enters_phi": True,
+            "phi_day_dim": 23,
+            "gauss_hermite_nodes": 301,
+        }
+    }
+    fitted = SimpleNamespace(
+        selected_rank=2,
+        phi_day_dimension=23,
+        gumbel_scale_mode="estimated_mle",
+        gumbel_scale=0.4,
+        day_shock_scale_mode="normal_estimated_mle",
+        day_shock_scale=0.3,
+        calibration_fingerprint="calibration",
+    )
+    monkeypatch.setattr("axid_synthetic.generator_mech.MECHMDCEVFit.load", lambda _: fitted)
+
+    provenance = real_study._mdcev_provenance(config)
+    assert provenance["phi_day_dimension"] == 23
+    assert provenance["inventory_enters_phi"] is True
+
+    fitted.phi_day_dimension = 22
+    with pytest.raises(ValueError, match="estimated positive patient and day disturbance scales"):
+        real_study._mdcev_provenance(config)
 
 
 def test_paired_moving_block_bootstrap_preserves_day_pairing():

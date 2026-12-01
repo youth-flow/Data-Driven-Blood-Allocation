@@ -10,10 +10,13 @@ MECH-DGP 是真实实验的合成预训练桥接层，不承担 P1/P2/P3 性能�
 4. 固定 `rank=2`、`kappa=1`、`G=280`、`0<=Y_i<=20`，并联合极大似然估计
    患者Gumbel尺度 `sigma` 与共享日级Normal冲击尺度 `tau` 的有界MDCEV发血量。
 
+MDCEV 固定为 M1：`log(gamma)` 仅使用17维患者特征；`log(phi)` 使用17维患者特征、
+23维标准化日级状态（含期初库存）及 rank-2 患者×日级交互。原始库存仍单独进入资源约束。
+
 当前实现仅保留：
 
 - `mech_calibration.py`：经验分布、条件模型和相关结构校准；
-- `mdcev_ech.py`：条件闭式MDCEV似然与101节点Gauss-Hermite边际极大似然；
+- `mdcev_ech.py`：条件闭式MDCEV似然与301节点Gauss-Hermite边际极大似然；
 - `generator_mech.py`：合成预训练数据与 MDCEV-PTO 条件模拟。
 
 唯一执行入口在仓库根目录：

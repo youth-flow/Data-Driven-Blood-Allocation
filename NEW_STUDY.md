@@ -50,7 +50,8 @@ MECH-DGP 只承担合成预训练数据的生成，不作为合成性能试验�
 
 1. `calibrate`：用真实训练期校准患者层、日级层和相关结构。
 2. `fit-mdcev`：固定 MDCEV `rank=2`、`kappa=1`，并与结构系数联合边际极大似然估计
-   患者Gumbel尺度 `sigma` 与共享日级Normal冲击尺度 `tau`；日级积分固定为101节点
+   患者Gumbel尺度 `sigma` 与共享日级Normal冲击尺度 `tau`；M1 的 `log(gamma)` 仅使用
+   患者特征，`log(phi)` 使用患者特征、23维日级状态及 rank-2 交互；日级积分固定为301节点
    Gauss-Hermite quadrature。
 3. `generate`：一次生成 262,144 个预训练日和 4,096 个独立诊断日，五种结构共同复用。
 4. `pretrain`：DAT、No-SA、No-State-Patient、Mean-Pool、Sum-Pool 各自固定 4,096 个优化步，

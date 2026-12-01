@@ -26,6 +26,8 @@ def test_new_study_config_freezes_data_decision_and_algorithms():
     assert str(config["data"]["test_end"]) == "2020-11-30"
     assert config["data"]["training_protocol"] == "fixed_steps_no_validation"
     assert config["mech"]["rank"] == 2
+    assert config["mech"]["phi_day_dim"] == 23
+    assert config["mech"]["inventory_enters_phi"] is True
     assert config["mech"]["conditional_draws"] == 2048
     assert config["mech"]["conditional_chunk_paths"] == 256
     assert config["mech"]["synthetic_pretrain_days"] == 262144
@@ -78,6 +80,8 @@ def test_new_study_config_defines_p1_p2_p3_and_two_service_metrics():
     ("mutate", "message"),
     [
         (lambda value: value["mech"].update(rank=1), "rank is frozen at 2"),
+        (lambda value: value["mech"].update(phi_day_dim=22), "phi"),
+        (lambda value: value["mech"].update(inventory_enters_phi=False), "inventory"),
         (lambda value: value["data"].update(test_start="2019-01-01"), "test window"),
         (lambda value: value["theory"].update(performance_comparisons=True), "no performance comparisons"),
         (lambda value: value["evaluation"]["metrics"].append("P_Oracle"), "exclude P_Oracle"),

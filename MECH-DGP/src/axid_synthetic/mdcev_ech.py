@@ -4,7 +4,8 @@ This module implements the terminal structural layer of the MDCEV-Based Empirica
 Calibrated Hierarchical DGP:
 
 * 17 standardized patient covariates in ``log(gamma)``;
-* 17 patient and 22 operational-day covariates in ``log(phi)``;
+* 17 patient and 23 standardized day-state covariates in ``log(phi)``,
+  including opening inventory;
 * a rank-2 patient-by-day interaction in the current study protocol;
 * a centred Gumbel disturbance with an estimated positive scale;
 * a mean-zero Normal shock shared by every patient on a day; and
@@ -13,7 +14,7 @@ Calibrated Hierarchical DGP:
 The outside good has no random disturbance.  Consequently, observed daily
 allocations identify the shadow price as ``lambda=G/(I-sum(Y))``.  Conditional
 on the shared day shock the bounded-MDCEV likelihood is closed form; the day
-shock is integrated by 101-node Gauss-Hermite quadrature.  Estimation therefore
+shock is integrated by 301-node Gauss-Hermite quadrature.  Estimation therefore
 does not solve the allocation problem inside each optimizer iteration.
 """
 
@@ -29,15 +30,15 @@ from torch import nn
 
 
 PATIENT_DIM = 17
-OPERATIONAL_DAY_DIM = 22
+OPERATIONAL_DAY_DIM = 23
 COMMON_TARGET = 280.0
 PATIENT_CAP = 20.0
 GUMBEL_LOCATION = -float(np.euler_gamma)
-GUMBEL_SCALE_LOWER = 0.05
+GUMBEL_SCALE_LOWER = 0.001
 GUMBEL_SCALE_UPPER = 2.0
 DAY_SHOCK_SCALE_LOWER = 1e-4
 DAY_SHOCK_SCALE_UPPER = 2.0
-GAUSS_HERMITE_NODES = 101
+GAUSS_HERMITE_NODES = 301
 _GH_NODES, _GH_WEIGHTS = np.polynomial.hermite.hermgauss(GAUSS_HERMITE_NODES)
 _GH_LOG_WEIGHTS = np.log(_GH_WEIGHTS) - 0.5 * math.log(math.pi)
 
@@ -53,7 +54,7 @@ def effective_parameter_count(
     though its factorized representation allocates ``r(p+q)`` coordinates.
     The final two degrees of freedom are the estimated patient-level Gumbel
     scale and shared day-shock scale.  Thus the default rank-0/1/2 models
-    have 60/98/134 effective parameters.
+    have 61/100/137 effective parameters.
     """
 
     rank, patient_dim, day_dim = int(rank), int(patient_dim), int(day_dim)
@@ -72,9 +73,8 @@ class PackedMDCEVData:
 
     ``patient`` and ``y`` are concatenated by day.  ``offsets`` has length
     ``T+1`` and identifies each day's half-open patient interval.  ``day``
-    excludes inventory: its 22 coordinates are the operational covariates
-    allowed to enter phi; inventory enters only the resource
-    constraint.
+    contains 22 operational covariates plus standardized opening inventory.
+    Raw inventory remains separately in the resource constraint.
     """
 
     patient: torch.Tensor
@@ -307,8 +307,9 @@ class BoundedMDCEV(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``log(gamma)`` and deterministic ``log(phi)`` mean ``v``.
 
-        ``operational_day`` may be one vector shared by all patients or one
-        row per patient.  It must not include inventory.
+        ``operational_day`` may be one standardized day-state vector shared
+        by all patients or one row per patient.  In the current protocol its
+        final coordinate is standardized opening inventory.
         """
 
         if patient.ndim != 2 or patient.shape[1] != self.patient_dim:
@@ -389,9 +390,12 @@ class BoundedMDCEV(nn.Module):
     ) -> torch.Tensor:
         """Daily joint likelihood conditional on each common-shock node.
 
-        Rows index common shock values and columns index days.  The zero,
-        interior and upper-bound contributions retain the closed-form MDCEV
-        likelihood; the daily Jacobian is independent of the shared shock.
+        Rows index common shock values and columns index days.  Patient-level
+        zero and interior terms are first aggregated exactly by day, so the
+        common-shock grid is evaluated on a ``nodes x days`` tensor rather
+        than a ``nodes x patients`` tensor.  The nonlinear upper-bound term
+        is evaluated only for patients observed at the cap and then summed by
+        day.  The daily Jacobian is independent of the shared shock.
         """
 
         data = data.validated()
@@ -416,35 +420,60 @@ class BoundedMDCEV(nn.Module):
         if not data.n_patients:
             return data.inventory.new_zeros((len(shock_nodes), data.n_days))
 
-        row_day = data.day[day_index]
-        log_gamma, v = self.log_parameters(data.patient, row_day)
+        # Evaluate day effects once per day.  Expanding ``data.day`` to one
+        # 23-vector per patient is both unnecessary and material at full scale.
+        log_gamma = self.gamma_intercept + data.patient @ self.gamma_patient
+        v = self.phi_intercept + data.patient @ self.phi_patient + (data.day @ self.phi_day)[day_index]
+        if self.rank:
+            patient_channel = data.patient @ self.interaction_patient
+            day_channel = data.day @ self.interaction_day
+            v = v + (patient_channel * day_channel[day_index]).sum(dim=-1)
         log_y = torch.where(data.y > 0, torch.log(data.y), -torch.inf)
         log_gamma_plus_y = torch.logaddexp(log_gamma, log_y)
         e = torch.log(shadow_price[day_index]) + log_gamma_plus_y - log_gamma - v
         scale = self.gumbel_scale
         log_scale = torch.log(scale)
-        z = (e.unsqueeze(0) - shock_nodes.unsqueeze(1)) / scale + float(np.euler_gamma)
+        z0 = e / scale + float(np.euler_gamma)
+        shock_shift = shock_nodes / scale
         at_cap = data.y >= cap - tolerance
         zero = data.y <= tolerance
         interior = ~(zero | at_cap)
 
-        row_contribution = torch.empty_like(z)
         not_cap = ~at_cap
-        if bool(not_cap.any()):
-            ordinary_z = z[:, not_cap]
-            is_interior = interior[not_cap].to(z.dtype).unsqueeze(0)
-            row_contribution[:, not_cap] = (
-                -torch.exp(-ordinary_z) - is_interior * ordinary_z - is_interior * log_scale
-            )
-        if bool(at_cap.any()):
-            row_contribution[:, at_cap] = _log_gumbel_survival(z[:, at_cap])
-        daily_rows = _segment_sum_rows(row_contribution, day_index, data.n_days)
+        log_noncap_mass = _segment_logsumexp(
+            torch.where(not_cap, -z0, -torch.inf),
+            day_index,
+            data.n_days,
+        )
+        interior_count = _segment_sum(interior.to(z0.dtype), day_index, data.n_days)
+        interior_z0 = _segment_sum(torch.where(interior, z0, 0.0), day_index, data.n_days)
 
         interior_log_scale = torch.where(interior, log_gamma_plus_y, -torch.inf)
         jacobian_negative = _segment_sum(torch.where(interior, log_gamma_plus_y, 0.0), day_index, data.n_days)
         jacobian_log_scale = _segment_logsumexp(interior_log_scale, day_index, data.n_days)
         log_jacobian = -jacobian_negative + torch.nn.functional.softplus(jacobian_log_scale - torch.log(remainder))
-        return daily_rows + log_jacobian.unsqueeze(0)
+
+        # Since z_i(eta)=z_i(0)-eta/scale, all zero/interior terms have the
+        # exact finite-dimensional daily representation below.  Keeping the
+        # non-cap mass in log space also handles all-cap days without 0*inf.
+        shifted_log_noncap_mass = log_noncap_mass.unsqueeze(0) + shock_shift.unsqueeze(1)
+        conditional = (
+            log_jacobian.unsqueeze(0)
+            - interior_z0.unsqueeze(0)
+            - interior_count.unsqueeze(0) * log_scale
+            + shock_shift.unsqueeze(1) * interior_count.unsqueeze(0)
+            - torch.exp(shifted_log_noncap_mass)
+        )
+
+        if bool(at_cap.any()):
+            cap_z = z0[at_cap].unsqueeze(0) - shock_shift.unsqueeze(1)
+            cap_rows = _log_gumbel_survival(cap_z)
+            conditional = conditional + _segment_sum_rows(
+                cap_rows,
+                day_index[at_cap],
+                data.n_days,
+            )
+        return conditional
 
     def conditional_log_likelihood(
         self,
@@ -620,8 +649,10 @@ class RankFit:
     def build_model(
         self,
         patient_dim: int = PATIENT_DIM,
-        day_dim: int = OPERATIONAL_DAY_DIM,
+        day_dim: int | None = None,
     ) -> BoundedMDCEV:
+        if day_dim is None:
+            day_dim = int(self.state_dict["phi_day"].shape[0])
         model = BoundedMDCEV(patient_dim, day_dim, self.rank)
         model.load_state_dict(self.state_dict)
         return model
@@ -636,10 +667,13 @@ def fit_bounded_mdcev_rank(
     rank: int,
     *,
     warm_start: RankFit | None = None,
+    warm_start_feature_steps: int = 0,
+    warm_start_feature_learning_rate: float = 0.02,
     starts: int = 3,
     adam_steps: int = 400,
     adam_learning_rate: float = 0.02,
     lbfgs_steps: int = 80,
+    lbfgs_rounds: int = 2,
     seed: int = 20261130,
     gradient_tolerance: float = 1e-3,
     device: str | torch.device = "cpu",
@@ -654,18 +688,28 @@ def fit_bounded_mdcev_rank(
     solve occurs inside this routine.
     """
 
-    if starts <= 0 or adam_steps < 0 or lbfgs_steps < 0 or adam_learning_rate <= 0:
+    if (
+        starts <= 0
+        or warm_start_feature_steps < 0
+        or warm_start_feature_learning_rate <= 0
+        or adam_steps < 0
+        or lbfgs_steps < 0
+        or lbfgs_rounds <= 0
+        or adam_learning_rate <= 0
+    ):
         raise ValueError("Invalid optimizer budget")
     data = data.to(device).validated()
     best_model: BoundedMDCEV | None = None
     best_log_likelihood = -math.inf
     any_converged = False
     best_gradient_inf = math.inf
+    objective_scale = max(1, data.n_days)
 
     for start in range(int(starts)):
         model = BoundedMDCEV(data.patient.shape[1], data.day.shape[1], rank, dtype=data.patient.dtype).to(device)
         model.reset_parameters(seed=int(seed) + 1009 * start)
-        if warm_start is not None:
+        use_warm_start = warm_start is not None and start == 0
+        if use_warm_start:
             current = model.state_dict()
             for name, source in warm_start.state_dict.items():
                 source = source.to(device=device, dtype=data.patient.dtype)
@@ -680,16 +724,52 @@ def fit_bounded_mdcev_rank(
                     and current[name].shape[1] > source.shape[1]
                 ):
                     current[name][:, : source.shape[1]] = source
+                elif name == "phi_day" and current[name].ndim == source.ndim == 1 and current[name].shape[0] == source.shape[0] + 1:
+                    current[name].zero_()
+                    current[name][:-1] = source
+                elif (
+                    name == "interaction_day"
+                    and current[name].ndim == source.ndim == 2
+                    and current[name].shape[0] == source.shape[0] + 1
+                    and current[name].shape[1] == source.shape[1]
+                ):
+                    current[name].zero_()
+                    current[name][:-1] = source
+                else:
+                    raise ValueError(
+                        f"Unsupported warm-start shape for {name}: source={tuple(source.shape)}, "
+                        f"target={tuple(current[name].shape)}"
+                    )
             model.load_state_dict(current)
-        initial_gumbel_scales = (0.25, 0.5, 1.0)
-        initial_day_scales = (0.10, 0.35, 0.75)
-        model.set_gumbel_scale(initial_gumbel_scales[start % len(initial_gumbel_scales)])
-        model.set_day_shock_scale(initial_day_scales[start % len(initial_day_scales)])
+            if warm_start_feature_steps:
+                feature_parameters = [model.phi_day]
+                if model.interaction_day is not None:
+                    feature_parameters.append(model.interaction_day)
+                feature_optimizer = torch.optim.Adam(
+                    feature_parameters,
+                    lr=float(warm_start_feature_learning_rate),
+                )
+                for _ in range(int(warm_start_feature_steps)):
+                    model.zero_grad(set_to_none=True)
+                    feature_objective = -model.log_likelihood(data, target=target, cap=cap) / objective_scale
+                    if not bool(torch.isfinite(feature_objective)):
+                        raise RuntimeError("Inventory-feature warm-start objective became non-finite")
+                    feature_objective.backward()
+                    model.phi_day.grad[:-1].zero_()
+                    if model.interaction_day is not None:
+                        model.interaction_day.grad[:-1].zero_()
+                    torch.nn.utils.clip_grad_norm_(feature_parameters, max_norm=100.0)
+                    feature_optimizer.step()
+        if not use_warm_start:
+            initial_gumbel_scales = (0.25, 0.5, 1.0)
+            initial_day_scales = (0.10, 0.35, 0.75)
+            model.set_gumbel_scale(initial_gumbel_scales[start % len(initial_gumbel_scales)])
+            model.set_day_shock_scale(initial_day_scales[start % len(initial_day_scales)])
         optimizer = torch.optim.Adam(model.parameters(), lr=float(adam_learning_rate))
         converged = True
         for _ in range(int(adam_steps)):
             optimizer.zero_grad(set_to_none=True)
-            objective = -model.log_likelihood(data, target=target, cap=cap)
+            objective = -model.log_likelihood(data, target=target, cap=cap) / objective_scale
             if not bool(torch.isfinite(objective)):
                 converged = False
                 break
@@ -704,27 +784,32 @@ def fit_bounded_mdcev_rank(
             model.balance_interaction_factors()
 
         if converged and lbfgs_steps:
-            optimizer_lbfgs = torch.optim.LBFGS(
-                model.parameters(),
-                lr=0.5,
-                max_iter=int(lbfgs_steps),
-                line_search_fn="strong_wolfe",
-            )
-
-            def closure():
-                optimizer_lbfgs.zero_grad(set_to_none=True)
-                value = -model.log_likelihood(data, target=target, cap=cap)
-                value.backward()
-                return value
-
+            steps_per_round = max(1, math.ceil(int(lbfgs_steps) / int(lbfgs_rounds)))
             try:
-                optimizer_lbfgs.step(closure)
-                model.balance_interaction_factors()
+                for round_index in range(int(lbfgs_rounds)):
+                    if round_index:
+                        model.balance_interaction_factors()
+                    optimizer_lbfgs = torch.optim.LBFGS(
+                        model.parameters(),
+                        lr=0.5,
+                        max_iter=steps_per_round,
+                        tolerance_grad=float(gradient_tolerance),
+                        tolerance_change=1e-12,
+                        line_search_fn="strong_wolfe",
+                    )
+
+                    def closure():
+                        optimizer_lbfgs.zero_grad(set_to_none=True)
+                        value = -model.log_likelihood(data, target=target, cap=cap) / objective_scale
+                        value.backward()
+                        return value
+
+                    optimizer_lbfgs.step(closure)
             except (RuntimeError, ValueError):
                 converged = False
 
         model.zero_grad(set_to_none=True)
-        mean_objective = -model.log_likelihood(data, target=target, cap=cap) / max(1, data.n_days)
+        mean_objective = -model.log_likelihood(data, target=target, cap=cap) / objective_scale
         if bool(torch.isfinite(mean_objective)):
             mean_objective.backward()
             gradient_inf = max(

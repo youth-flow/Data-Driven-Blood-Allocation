@@ -84,7 +84,10 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
             mdcev_error_scale=config["mech"]["error_scale"],
             mdcev_day_shock=config["mech"]["day_shock"],
             gauss_hermite_nodes=int(config["mech"]["gauss_hermite_nodes"]),
+            phi_day_dim=int(config["mech"]["phi_day_dim"]),
+            inventory_enters_phi=bool(config["mech"]["inventory_enters_phi"]),
             calibration=config["mech"]["calibration_artifact"],
+            warm_start=config["mech"]["warm_start_artifact"],
             mdcev=config["mech"]["mdcev_artifact"],
             synthetic_root=config["mech"]["synthetic_root"],
             pretrained_checkpoints=config["dat"]["pretrained_checkpoints"],
@@ -170,7 +173,7 @@ def _bridge_calibrate(config: Mapping[str, Any]) -> Any:
 
 
 def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
-    from axid_synthetic.generator_mech import fit_mdcev_from_processed
+    from axid_synthetic.generator_mech import MECHMDCEVFit, fit_mdcev_from_processed
     from axid_synthetic.mech_calibration import MECHCalibration
 
     source = Path(config["mech"]["calibration_artifact"])
@@ -178,15 +181,21 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
     if output.exists():
         raise FileExistsError(f"MDCEV artifact already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
+    warm_path = Path(config["mech"]["warm_start_artifact"])
+    warm_start = None if smoke else MECHMDCEVFit.load(warm_path)
     fit = config["mech"]["fit"]
     fitted = fit_mdcev_from_processed(
         _processed_fold(config),
         MECHCalibration.load(source),
         ranks=[2],
+        warm_start_fit=warm_start,
+        warm_start_feature_steps=0 if smoke else int(fit.get("warm_start_feature_steps", 0)),
+        warm_start_feature_learning_rate=float(fit.get("warm_start_feature_learning_rate", 0.02)),
         starts=1 if smoke else int(fit["starts"]),
         adam_steps=2 if smoke else int(fit["adam_steps"]),
         adam_learning_rate=float(fit["learning_rate"]),
         lbfgs_steps=1 if smoke else int(fit["lbfgs_steps"]),
+        lbfgs_rounds=1 if smoke else int(fit.get("lbfgs_rounds", 2)),
         seed=int(config["mech"]["seed"]),
         device="cpu",
         gradient_tolerance=float(fit["gradient_tolerance"]),
@@ -194,6 +203,8 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
     )
     if int(fitted.selected_rank) != 2:
         raise RuntimeError("The MDCEV fit did not preserve frozen rank=2")
+    if fitted.phi_day_dimension != 23 or not bool(config["mech"]["inventory_enters_phi"]):
+        raise RuntimeError("The MDCEV fit did not include standardized inventory in phi")
     if (
         config["mech"]["error_scale"] != "estimated_mle"
         or fitted.gumbel_scale_mode != "estimated_mle"
@@ -208,12 +219,18 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
         raise RuntimeError("The MDCEV Gumbel scale is near its estimation boundary; widen the bounds and refit")
     if selected_diagnostic.get("day_shock_scale_near_upper_boundary", False):
         raise RuntimeError("The MDCEV day-shock scale is near its estimation boundary; widen the bounds and refit")
+    if warm_start is not None:
+        selected_diagnostic["warm_start_artifact"] = str(warm_path)
+        selected_diagnostic["warm_start_artifact_sha256"] = sha256(warm_path)
     fitted.save(output)
     return {
         "stage": "fit-mdcev",
         "output": str(output),
         "artifact_sha256": sha256(output),
         "selected_rank": 2,
+        "phi_day_dimension": fitted.phi_day_dimension,
+        "inventory_enters_phi": True,
+        "warm_start_artifact_sha256": None if warm_start is None else sha256(warm_path),
         "error_scale": "estimated_mle",
         "gumbel_scale_mode": fitted.gumbel_scale_mode,
         "gumbel_scale": float(fitted.gumbel_scale),

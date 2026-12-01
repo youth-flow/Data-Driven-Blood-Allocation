@@ -43,16 +43,18 @@ mdcev:
   patient_bound: 20.0
   gumbel_location: minus_euler_constant_times_scale
   gumbel_scale: estimated_mle
-  gumbel_scale_bounds: [0.05, 2.0]
+  gumbel_scale_bounds: [0.001, 2.0]
   gumbel_scale_starts: [0.25, 0.5, 1.0]
   day_shock_distribution: normal_mean_zero
   day_shock_scale: estimated_mle
   day_shock_scale_bounds: [0.0001, 2.0]
   day_shock_scale_starts: [0.10, 0.35, 0.75]
-  gauss_hermite_nodes: 101
-  inventory_enters_phi: false
+  gauss_hermite_nodes: 301
+  inventory_enters_phi: true
+  phi_day_dimension: 23
+  inventory_transform: training_standardization_only
   interaction_rank: 2
-  effective_parameter_count: 134
+  effective_parameter_count: 137
   estimator: gauss_hermite_marginal_bounded_mdcev_maximum_likelihood
 
 generation:

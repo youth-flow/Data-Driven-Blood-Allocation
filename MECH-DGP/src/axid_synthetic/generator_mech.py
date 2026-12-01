@@ -15,18 +15,6 @@ from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
-import torch
-
-from .mdcev_ech import (
-    BoundedMDCEV,
-    COMMON_TARGET,
-    GAUSS_HERMITE_NODES,
-    PATIENT_CAP,
-    PackedMDCEVData,
-    draw_centered_gumbel,
-    draw_day_shock,
-    fit_bounded_mdcev_candidates,
-)
 from .mech_calibration import (
     CALENDAR_FEATURES,
     DAY_FEATURES,
@@ -38,6 +26,22 @@ from .mech_calibration import (
     MECHCalibration,
     calendar_draw,
     visible_summaries,
+)
+import torch
+
+from .mdcev_ech import (
+    BoundedMDCEV,
+    COMMON_TARGET,
+    GAUSS_HERMITE_NODES,
+    GUMBEL_SCALE_LOWER,
+    GUMBEL_SCALE_UPPER,
+    PATIENT_CAP,
+    PackedMDCEVData,
+    RankFit,
+    draw_centered_gumbel,
+    draw_day_shock,
+    fit_bounded_mdcev_rank,
+    fit_bounded_mdcev_candidates,
 )
 
 
@@ -76,6 +80,13 @@ class MECHMDCEVFit:
     day_shock_scale: float = 0.0
     day_shock_scale_mode: str = "fixed_zero"
 
+    @property
+    def phi_day_dimension(self) -> int:
+        value = self.state.get("phi_day")
+        if value is None or np.asarray(value).ndim != 1:
+            raise ValueError("MDCEV artifact has no valid phi-day coefficient vector")
+        return int(np.asarray(value).shape[0])
+
     @classmethod
     def from_rank_fits(cls, selected, fits, calibration_fingerprint: str) -> "MECHMDCEVFit":
         scales = {fit.rank: float(fit.gumbel_scale) for fit in fits}
@@ -109,7 +120,7 @@ class MECHMDCEVFit:
         )
 
     def build_model(self, dtype: torch.dtype = torch.float64) -> BoundedMDCEV:
-        model = BoundedMDCEV(len(PATIENT_FEATURES), len(DAY_OPERATIONAL_FEATURES), self.selected_rank, dtype=dtype)
+        model = BoundedMDCEV(len(PATIENT_FEATURES), self.phi_day_dimension, self.selected_rank, dtype=dtype)
         state = {name: torch.as_tensor(value, dtype=dtype) for name, value in self.state.items()}
         current = model.state_dict()
         unexpected = set(state) - set(current)
@@ -156,15 +167,17 @@ class MECHMDCEVFit:
                     "target": self.target,
                     "cap": self.cap,
                     "patient_dimension": len(PATIENT_FEATURES),
-                    "operational_day_dimension": len(DAY_OPERATIONAL_FEATURES),
+                    "phi_day_dimension": self.phi_day_dimension,
+                    "inventory_enters_phi": self.phi_day_dimension == len(DAY_FEATURES),
                     "gumbel_scale": fitted_scale,
+                    "gumbel_scale_bounds": [GUMBEL_SCALE_LOWER, GUMBEL_SCALE_UPPER],
                     "gumbel_scale_mode": self.gumbel_scale_mode,
                     "day_shock_distribution": "normal_mean_zero",
                     "day_shock_scale": self.day_shock_scale,
                     "day_shock_variance": self.day_shock_scale**2,
                     "day_shock_scale_mode": self.day_shock_scale_mode,
                     "gauss_hermite_nodes": GAUSS_HERMITE_NODES,
-                    "artifact_version": 3,
+                    "artifact_version": 4,
                 },
                 separators=(",", ":"),
             )
@@ -198,12 +211,27 @@ class MECHMDCEVFit:
             raise ValueError("Invalid MDCEV day-shock scale metadata")
         if day_mode == "normal_estimated_mle" and day_scale <= 0:
             raise ValueError("Estimated MDCEV day-shock scale must be positive")
-        if day_mode == "normal_estimated_mle" and int(metadata.get("gauss_hermite_nodes", -1)) != GAUSS_HERMITE_NODES:
+        quadrature_nodes = int(metadata.get("gauss_hermite_nodes", -1))
+        if day_mode == "normal_estimated_mle" and quadrature_nodes not in {101, GAUSS_HERMITE_NODES}:
             raise ValueError("MDCEV artifact uses an incompatible Gauss-Hermite rule")
         if day_mode == "fixed_zero" and day_scale != 0:
             raise ValueError("Fixed-zero MDCEV day shock must have zero scale")
         if day_mode not in {"fixed_zero", "normal_estimated_mle"}:
             raise ValueError("Invalid MDCEV day-shock mode")
+        state_day_dimension = int(np.asarray(state.get("phi_day", np.empty(0))).shape[0])
+        metadata_day_dimension = int(metadata.get("phi_day_dimension", metadata.get("operational_day_dimension", 0)))
+        if state_day_dimension not in {len(DAY_OPERATIONAL_FEATURES), len(DAY_FEATURES)}:
+            raise ValueError("MDCEV artifact has an unsupported phi-day dimension")
+        if metadata_day_dimension != state_day_dimension:
+            raise ValueError("MDCEV phi-day metadata and model state disagree")
+        if "gumbel_scale_logit" in state and mode == "estimated_mle":
+            probability = (scale - GUMBEL_SCALE_LOWER) / (GUMBEL_SCALE_UPPER - GUMBEL_SCALE_LOWER)
+            if not 0.0 < probability < 1.0:
+                raise ValueError("Stored MDCEV Gumbel scale is outside the active estimation bounds")
+            state["gumbel_scale_logit"] = np.asarray(
+                np.log(probability / (1.0 - probability)),
+                dtype=state["gumbel_scale_logit"].dtype,
+            )
         fitted = cls(
             selected_rank=int(metadata["selected_rank"]),
             state=state,
@@ -265,7 +293,10 @@ def packed_mdcev_training_data(processed: str | Path, calibration: MECHCalibrati
     if np.any(daily["It"].to_numpy(float) - daily["D"].to_numpy(float) <= 0):
         raise ValueError("Bounded-MDCEV likelihood requires positive observed remainder I-D")
     patient = calibration.standardize_patients(rows[PATIENT_FEATURES].to_numpy(float))
-    day = calibration.standardize_day_operational(daily[DAY_OPERATIONAL_FEATURES].to_numpy(float))
+    day = calibration.standardize_mdcev_day(
+        daily[DAY_OPERATIONAL_FEATURES].to_numpy(float),
+        daily["It"].to_numpy(float),
+    )
     return PackedMDCEVData.from_arrays(
         patient,
         day,
@@ -279,13 +310,63 @@ def fit_mdcev_from_processed(
     processed: str | Path,
     calibration: MECHCalibration,
     ranks: Sequence[int] = (2,),
+    warm_start_fit: MECHMDCEVFit | None = None,
     **fit_options,
 ) -> MECHMDCEVFit:
     if tuple(ranks) != (2,):
         raise ValueError("The current MECH-DGP protocol fixes the MDCEV interaction rank at two")
     data = packed_mdcev_training_data(processed, calibration)
-    selected, fits = fit_bounded_mdcev_candidates(data, ranks=ranks, **fit_options)
-    return MECHMDCEVFit.from_rank_fits(selected, fits, calibration.fingerprint())
+    if warm_start_fit is None:
+        selected, fits = fit_bounded_mdcev_candidates(data, ranks=ranks, **fit_options)
+        return MECHMDCEVFit.from_rank_fits(selected, fits, calibration.fingerprint())
+
+    if warm_start_fit.selected_rank != 2 or warm_start_fit.calibration_fingerprint != calibration.fingerprint():
+        raise ValueError("Warm-start MDCEV artifact is incompatible with the requested fit")
+    if warm_start_fit.phi_day_dimension not in {len(DAY_OPERATIONAL_FEATURES), len(DAY_FEATURES)}:
+        raise ValueError("Warm-start MDCEV artifact has an unsupported day dimension")
+    state = {name: np.asarray(value).copy() for name, value in warm_start_fit.state.items()}
+    if warm_start_fit.phi_day_dimension == len(DAY_OPERATIONAL_FEATURES):
+        state["phi_day"] = np.concatenate([state["phi_day"], np.zeros(1, dtype=state["phi_day"].dtype)])
+        state["interaction_day"] = np.vstack(
+            [state["interaction_day"], np.zeros((1, state["interaction_day"].shape[1]), dtype=state["interaction_day"].dtype)]
+        )
+    warm_state = {name: torch.as_tensor(value, dtype=data.patient.dtype) for name, value in state.items()}
+    warm = RankFit(
+        rank=2,
+        log_likelihood=float("nan"),
+        bic=float("nan"),
+        effective_parameters=0,
+        allocated_parameters=sum(value.numel() for value in warm_state.values()),
+        gumbel_scale=warm_start_fit.gumbel_scale,
+        gumbel_scale_near_boundary=False,
+        day_shock_scale=warm_start_fit.day_shock_scale,
+        day_shock_scale_near_zero=False,
+        day_shock_scale_near_upper_boundary=False,
+        gradient_inf=float("nan"),
+        state_dict=warm_state,
+        converged=True,
+    )
+    require_convergence = bool(fit_options.pop("require_convergence", True))
+    with torch.no_grad():
+        nested_log_likelihood = float(
+            warm.build_model(day_dim=len(DAY_FEATURES)).log_likelihood(
+                data,
+                target=float(fit_options.get("target", COMMON_TARGET)),
+                cap=float(fit_options.get("cap", PATIENT_CAP)),
+            )
+        )
+    selected = fit_bounded_mdcev_rank(data, 2, warm_start=warm, **fit_options)
+    if require_convergence and not selected.converged:
+        raise RuntimeError(f"Inventory-augmented MDCEV refinement did not converge: {selected.gradient_inf}")
+    if selected.log_likelihood + 1e-6 < nested_log_likelihood:
+        raise RuntimeError("Inventory-augmented MDCEV refinement reduced the nested log likelihood")
+    fitted = MECHMDCEVFit.from_rank_fits(selected, [selected], calibration.fingerprint())
+    fitted.diagnostics[0].update(
+        warm_start_phi_day_dimension=warm_start_fit.phi_day_dimension,
+        warm_start_nested_log_likelihood=nested_log_likelihood,
+        log_likelihood_improvement=selected.log_likelihood - nested_log_likelihood,
+    )
+    return fitted
 
 
 @dataclass(frozen=True)
@@ -364,6 +445,8 @@ class MECHDGP:
     def __init__(self, calibration: MECHCalibration, mdcev_fit: MECHMDCEVFit):
         if mdcev_fit.calibration_fingerprint != calibration.fingerprint():
             raise ValueError("Bounded-MDCEV fit was estimated with a different calibration artifact")
+        if mdcev_fit.phi_day_dimension != len(DAY_FEATURES):
+            raise ValueError("MECH-DGP simulation requires inventory in the 23-dimensional phi day state")
         self.calibration = calibration
         self.mdcev_fit = mdcev_fit
         self.mdcev = mdcev_fit.build_model()
@@ -393,7 +476,7 @@ class MECHDGP:
         all_patients = np.vstack(all_by_day) if all_offsets[-1] else np.empty((0, len(PATIENT_FEATURES)), dtype=float)
         if len(all_patients):
             standardized_patient = self.calibration.standardize_patients(all_patients)
-            standardized_day = self.calibration.standardize_day_operational(day_operational)
+            standardized_day = self.calibration.standardize_mdcev_day(day_operational, inventory)
             row_day = np.repeat(standardized_day, all_counts, axis=0)
             with torch.no_grad():
                 log_gamma, deterministic_log_phi = self.mdcev.log_parameters(
@@ -492,7 +575,7 @@ class MECHDGP:
             counts = np.asarray([len(values) for values in all_by_path], dtype=np.int64)
             all_patients = np.vstack(all_by_path) if counts.sum() else np.empty((0, len(PATIENT_FEATURES)))
             standardized_patient = self.calibration.standardize_patients(all_patients)
-            standardized_day = self.calibration.standardize_day_operational(day_operational)
+            standardized_day = self.calibration.standardize_mdcev_day(day_operational, float(inventory))
             # Every conditional path shares the same observed morning state;
             # repeat that one state once for each patient in the packed paths.
             row_day = np.repeat(standardized_day[None, :], int(counts.sum()), axis=0)
@@ -676,6 +759,9 @@ class MECHDGP:
                 "n_train": int(n_train),
                 "n_test": int(n_test),
                 "mdcev_rank": self.mdcev_fit.selected_rank,
+                "phi_day_dimension": self.mdcev_fit.phi_day_dimension,
+                "phi_day_dim": self.mdcev_fit.phi_day_dimension,
+                "inventory_enters_phi": True,
                 "gumbel_scale": self.mdcev_fit.gumbel_scale,
                 "gumbel_scale_mode": self.mdcev_fit.gumbel_scale_mode,
                 "day_shock_distribution": "normal_mean_zero",

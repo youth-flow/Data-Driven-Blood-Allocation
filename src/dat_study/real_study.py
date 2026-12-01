@@ -61,7 +61,10 @@ def _mdcev_provenance(config):
     if (
         config["mech"].get("error_scale") != "estimated_mle"
         or config["mech"].get("day_shock") != "normal_estimated_mle"
+        or config["mech"].get("inventory_enters_phi") is not True
+        or int(config["mech"].get("phi_day_dim", -1)) != 23
         or int(fitted.selected_rank) != 2
+        or fitted.phi_day_dimension != 23
         or fitted.gumbel_scale_mode != "estimated_mle"
         or fitted.day_shock_scale_mode != "normal_estimated_mle"
         or not np.isfinite(scale)
@@ -74,6 +77,8 @@ def _mdcev_provenance(config):
         "mdcev_artifact": str(path),
         "mdcev_artifact_sha256": sha256(path),
         "mdcev_rank": 2,
+        "phi_day_dimension": fitted.phi_day_dimension,
+        "inventory_enters_phi": True,
         "error_scale": "estimated_mle",
         "gumbel_scale_mode": fitted.gumbel_scale_mode,
         "gumbel_scale": scale,
@@ -272,6 +277,8 @@ def run_bridge_pretrain(config, smoke=False):
         int(generation.get("n_train", -1)) == expected_train
         and int(generation.get("n_test", -1)) == expected_eval
         and int(generation.get("mdcev_rank", -1)) == 2
+        and int(generation.get("phi_day_dim", -1)) == mdcev["phi_day_dimension"]
+        and generation.get("inventory_enters_phi") is True
         and float(generation.get("G", -1)) == _single_tau_target(config)[1]
         and int(generation.get("patient_dimension", -1)) == int(config["data"]["patient_dim"])
         and int(generation.get("day_dimension", -1))

@@ -36,7 +36,11 @@ def _fold():
 def test_predict_mdcev_pto_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
-    monkeypatch.setattr(pto.MECHMDCEVFit, "load", lambda _: SimpleNamespace(selected_rank=2))
+    monkeypatch.setattr(
+        pto.MECHMDCEVFit,
+        "load",
+        lambda _: SimpleNamespace(selected_rank=2, phi_day_dimension=23),
+    )
 
     class FakeMechanism:
         def __init__(self, calibration, fitted):
@@ -54,12 +58,32 @@ def test_predict_mdcev_pto_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
     assert result[:, 0].tolist() == [4.0, 6.0]
     assert calls[0][0] == (0, 17)
     assert calls[1][0] == (2, 17)
+    assert calls[0][1].shape == calls[1][1].shape == (22,)
+    np.testing.assert_array_equal(calls[0][1], np.arange(22, dtype=float))
+    np.testing.assert_array_equal(calls[1][1], np.arange(22, dtype=float) + 1)
+    assert calls[0][2] == 300.0
+    assert calls[1][2] == 310.0
     assert calls[0][3] == {"draws": 4, "chunk_paths": 2, "seed": 17}
     assert calls[1][3]["seed"] == 18
 
 
 def test_predict_mdcev_pto_rejects_nonprotocol_rank(monkeypatch, tmp_path):
     monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
-    monkeypatch.setattr(pto.MECHMDCEVFit, "load", lambda _: SimpleNamespace(selected_rank=1))
+    monkeypatch.setattr(
+        pto.MECHMDCEVFit,
+        "load",
+        lambda _: SimpleNamespace(selected_rank=1, phi_day_dimension=23),
+    )
     with pytest.raises(ValueError, match="rank at two"):
+        pto.predict_mdcev_pto(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)
+
+
+def test_predict_mdcev_pto_rejects_legacy_phi_day_dimension(monkeypatch, tmp_path):
+    monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
+    monkeypatch.setattr(
+        pto.MECHMDCEVFit,
+        "load",
+        lambda _: SimpleNamespace(selected_rank=2, phi_day_dimension=22),
+    )
+    with pytest.raises(ValueError, match="23"):
         pto.predict_mdcev_pto(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)

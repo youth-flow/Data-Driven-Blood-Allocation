@@ -738,6 +738,19 @@ class MECHCalibration:
     def standardize_day_operational(self, values: np.ndarray) -> np.ndarray:
         return (np.asarray(values, float) - self.day_mean) / self.day_std
 
+    def standardize_mdcev_day(self, operational: np.ndarray, inventory: np.ndarray | float) -> np.ndarray:
+        """Standardize the 22 operational fields and append standardized raw inventory."""
+
+        operational = self.standardize_day_operational(operational)
+        inventory = (np.asarray(inventory, float) - self.inventory.mean) / self.inventory.sd
+        if operational.ndim == 1:
+            if inventory.size != 1:
+                raise ValueError("One inventory value is required for one operational-day vector")
+            return np.concatenate([operational, inventory.reshape(1)])
+        if operational.ndim == 2 and inventory.reshape(-1).shape == (len(operational),):
+            return np.column_stack([operational, inventory.reshape(-1)])
+        raise ValueError("Operational-day rows and inventory values are not aligned")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "metadata": self.metadata,
