@@ -11,4 +11,4 @@ def predict_artifact(state, data, config):
     seed_everything(config["seed"])
     model = new_model(data, config)
     model.load_state_dict(state["model_state"], strict=True)
-    return predict(model, "Set-ETO", DailySets(data, "eval"), data, config)
+    return predict(model, "Set-PTO", DailySets(data, "eval"), data, config)

@@ -9,10 +9,13 @@ PACKAGES = {
     "SAA": "saa_experiment",
     "wSAA": "wsaa_experiment",
     "Set-ETO": "set_eto",
+    "Set-PTO": "set_eto",
     "LQR": "lqr_experiment",
     "GBQR": "gbqr_experiment",
     "DeepQR": "deep_qr",
+    "Set-QR": "set_qr",
     "NB": "nb_experiment",
+    "PTO": "nb_experiment",
 }
 
 MODEL_PATHS = {
@@ -20,10 +23,13 @@ MODEL_PATHS = {
     "SAA": "SAA/SAA",
     "wSAA": "SAA/wSAA",
     "Set-ETO": "ETO/Set-ETO",
+    "Set-PTO": "ETO/Set-ETO",
     "LQR": "QR/LQR",
     "GBQR": "QR/GBQR",
     "DeepQR": "QR/DeepQR",
+    "Set-QR": "QR/SetQR",
     "NB": "QR/NB",
+    "PTO": "QR/NB",
 }
 
 

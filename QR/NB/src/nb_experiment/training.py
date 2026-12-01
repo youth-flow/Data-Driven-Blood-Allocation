@@ -1,4 +1,4 @@
-"""Maximum-likelihood training for the fixed-state NB baseline."""
+"""Maximum-likelihood training for fixed-dimensional PTO."""
 
 from __future__ import annotations
 
@@ -93,7 +93,7 @@ def fit_predict(data, config, recipe=None):
             mean, dispersion = model(x[indices])
             loss = negative_log_likelihood(mean, dispersion, z[indices])
             if not torch.isfinite(loss):
-                raise RuntimeError("Nonfinite NB likelihood")
+                raise RuntimeError("Nonfinite PTO likelihood")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), float(settings["gradient_clip"]))
             optimizer.step()
@@ -112,7 +112,7 @@ def fit_predict(data, config, recipe=None):
         if maximum_steps is not None and steps >= maximum_steps:
             break
     if maximum_steps is not None and steps != maximum_steps:
-        raise RuntimeError(f"NB produced {steps} optimizer steps; expected {maximum_steps}")
+        raise RuntimeError(f"PTO produced {steps} optimizer steps; expected {maximum_steps}")
     with torch.no_grad():
         _, fitted_dispersion = model(x[:1])
     prediction = predict(model, evaluation_x, config)

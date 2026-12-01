@@ -159,6 +159,10 @@ def test_new_study_config_rejects_design_drift(mutate, message):
             ["real", "--group", "iid-nb"],
             {"command": "real", "protocols": ["IID-NB-MDCEV-SAA-EXPLORATORY"]},
         ),
+        (
+            ["real", "--group", "iid-six"],
+            {"command": "real", "protocols": ["IID-SIX-BASELINES"]},
+        ),
         (["summarize", "--run", "paper"], {"command": "summarize", "run": "paper"}),
     ],
 )

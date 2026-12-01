@@ -1,4 +1,4 @@
-"""Negative-binomial MLP for half-unit daily blood demand."""
+"""Negative-binomial MLP used by the fixed-dimensional PTO baseline."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ class NegativeBinomialMLP(nn.Module):
         settings = config["nb"]
         widths = [int(value) for value in settings["hidden_dims"]]
         if int(input_dim) != 23 or widths != [64, 32]:
-            raise ValueError("NB requires the frozen 23-64-32 architecture")
+            raise ValueError("PTO requires the frozen 23-64-32 architecture")
         layers = []
         previous = int(input_dim)
         dropout = float(settings.get("dropout", 0.0))

@@ -1,1 +1,1 @@
-"""Fixed-state negative-binomial distributional PTO baseline."""
+"""Fixed-dimensional negative-binomial PTO baseline."""

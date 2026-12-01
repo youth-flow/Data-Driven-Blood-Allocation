@@ -113,6 +113,8 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
             protocols = ["IID-MDCEV-SAA"]
         elif args.group == "iid-nb":
             protocols = ["IID-NB-MDCEV-SAA-EXPLORATORY"]
+        elif args.group == "iid-six":
+            protocols = ["IID-SIX-BASELINES"]
         else:
             protocols = [next(key for key, value in GROUP_IDS.items() if value == group) for group in selected]
         common.update(
@@ -354,6 +356,8 @@ def dispatch(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
             return _real_study_function("run_iid_baselines")(config, smoke=args.smoke)
         if args.group == "iid-nb":
             return _real_study_function("run_iid_nb")(config, smoke=args.smoke)
+        if args.group == "iid-six":
+            return importlib.import_module("dat_study.six_baselines").run_six_baselines(config, smoke=args.smoke)
         return _real_study_function("run_real_group")(config, args.group, smoke=args.smoke)
     if args.command == "summarize":
         return _real_study_function("summarize_real_study")(config, run=args.run)
@@ -375,7 +379,11 @@ def _parser() -> argparse.ArgumentParser:
     bridge.add_argument("--smoke", action="store_true")
 
     real = commands.add_parser("real", help="Run held-out 2020 P1/P2/P3 experiments")
-    real.add_argument("--group", choices=(*REAL_GROUPS, "all", "iid-mdcev-saa", "iid-nb"), required=True)
+    real.add_argument(
+        "--group",
+        choices=(*REAL_GROUPS, "all", "iid-mdcev-saa", "iid-nb", "iid-six"),
+        required=True,
+    )
     real.add_argument("--smoke", action="store_true")
 
     summarize = commands.add_parser("summarize", help="Summarize one real-data run")

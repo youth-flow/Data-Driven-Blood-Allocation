@@ -30,10 +30,13 @@ BASELINE_CONFIGS = {
     "LQR": "QR/LQR/configs/main.yaml",
     "GBQR": "QR/GBQR/configs/main.yaml",
     "DeepQR": "QR/DeepQR/configs/main.yaml",
+    "Set-QR": "QR/SetQR/configs/main.yaml",
     "NB": "QR/NB/configs/main.yaml",
+    "PTO": "QR/NB/configs/main.yaml",
     "Set-ETO": "ETO/Set-ETO/configs/main.yaml",
+    "Set-PTO": "ETO/Set-ETO/configs/main.yaml",
 }
-STOCHASTIC_BASELINES = {"wSAA", "DeepQR", "NB", "Set-ETO"}
+STOCHASTIC_BASELINES = {"wSAA", "DeepQR", "Set-QR", "NB", "PTO", "Set-ETO", "Set-PTO"}
 
 
 def _path(value):

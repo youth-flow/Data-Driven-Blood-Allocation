@@ -1,5 +1,5 @@
-# DeepSets-ETO
+# Set-PTO
 
-患者共享 MLP 经有效患者 Mean Pool，与日级状态融合后拟合固定 HurdleGamma 分布并输出 0.9 条件分位数。结果表中名称为 `DeepSets-ETO`，代码后端名称为 `Set-ETO`。
+患者 17 维 token 经共享 MLP 和 Mean Pool 形成置换不变集合表示，再与 23 维日级状态融合。模型通过负二项 NB2 极大似然估计条件需求分布，输出 0.9 条件分位数。离散参数为全局 MLE 参数。
 
 统一入口为根目录 `scripts/run_new_study.py`。

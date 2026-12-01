@@ -10,6 +10,13 @@ from torch.nn import functional as F
 SUPPORTED_DISTRIBUTIONS = ("Normal", "NegativeBinomial", "SmoothedNegativeBinomial", "HurdleGamma")
 
 
+def _inverse_softplus(value: float) -> float:
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("Softplus initialization must be finite and positive")
+    return value if value > 20.0 else math.log(math.expm1(value))
+
+
 def _mlp(input_dim: int, hidden_dims: list[int], output_dim: int, dropout: float):
     layers: list[nn.Module] = []
     current = input_dim
@@ -23,7 +30,16 @@ def _mlp(input_dim: int, hidden_dims: list[int], output_dim: int, dropout: float
 class DeepSetsDistribution(nn.Module):
     """Pure DeepSets model: patient phi, mean pooling, day fusion, distribution head."""
 
-    def __init__(self, order_num_dim, day_dim, category_cardinalities, config, distribution):
+    def __init__(
+        self,
+        order_num_dim,
+        day_dim,
+        category_cardinalities,
+        config,
+        distribution,
+        initial_mean=None,
+        initial_dispersion=None,
+    ):
         super().__init__()
         if distribution not in SUPPORTED_DISTRIBUTIONS:
             raise ValueError(f"Unsupported distribution: {distribution}")
@@ -42,9 +58,18 @@ class DeepSetsDistribution(nn.Module):
         if not patient_dims or not day_dims:
             raise ValueError("Patient and day hidden dimensions must be nonempty.")
         dropout = float(config["dropout"])
+        if distribution == "NegativeBinomial" and (
+            patient_dims != [64, 32]
+            or day_dims != [64, 32]
+            or list(config["head_hidden_dims"]) != [64]
+            or dropout != 0.0
+        ):
+            raise ValueError("Set-PTO requires the frozen 64-32/64-32/64 architecture")
         self.phi = _mlp(order_num_dim + sum(embedding_dims), patient_dims[:-1], patient_dims[-1], dropout)
         self.day_encoder = _mlp(day_dim, day_dims[:-1], day_dims[-1], dropout)
-        output_dim = {"Normal": 2, "NegativeBinomial": 2, "SmoothedNegativeBinomial": 2, "HurdleGamma": 3}[distribution]
+        output_dim = {"Normal": 2, "NegativeBinomial": 1, "SmoothedNegativeBinomial": 2, "HurdleGamma": 3}[
+            distribution
+        ]
         self.head = _mlp(
             patient_dims[-1] + day_dims[-1],
             list(config["head_hidden_dims"]),
@@ -52,20 +77,43 @@ class DeepSetsDistribution(nn.Module):
             dropout,
         )
         self.parameter_floor = float(config.get("parameter_floor", 1e-3))
+        self.raw_dispersion = None
+        if self.distribution == "NegativeBinomial":
+            if initial_mean is None or initial_dispersion is None:
+                raise ValueError("NegativeBinomial requires moment-based initial values")
+            self.raw_dispersion = nn.Parameter(
+                torch.tensor(_inverse_softplus(float(initial_dispersion) - self.parameter_floor))
+            )
+            nn.init.zeros_(self.head[-1].weight)
+            nn.init.constant_(
+                self.head[-1].bias,
+                _inverse_softplus(float(initial_mean) - self.parameter_floor),
+            )
+
+    def dispersion(self):
+        if self.raw_dispersion is None:
+            raise ValueError("This distribution has no global NB2 dispersion")
+        return F.softplus(self.raw_dispersion) + self.parameter_floor
 
     def forward(self, batch):
         embedded = [layer(batch["order_cat"][:, :, index]) for index, layer in enumerate(self.embeddings)]
         patient = self.phi(torch.cat([batch["order_num"], *embedded], dim=-1))
         mask = batch["order_mask"].to(patient.dtype)
         pooled = (patient * mask.unsqueeze(-1)).sum(dim=1) / mask.sum(dim=1, keepdim=True).clamp_min(1.0)
-        day = self.day_encoder(batch.get("day_features", batch["day_num"]))
+        day_input = batch["day_features"] if "day_features" in batch else batch["day_num"]
+        day = self.day_encoder(day_input)
         raw = self.head(torch.cat([pooled, day], dim=-1))
         floor = self.parameter_floor
         if self.distribution == "Normal":
             return {"mu": F.softplus(raw[:, 0]), "sigma": F.softplus(raw[:, 1]) + floor}
-        if self.distribution in {"NegativeBinomial", "SmoothedNegativeBinomial"}:
+        if self.distribution == "NegativeBinomial":
             return {
-                "mean_count": F.softplus(raw[:, 0]),
+                "mean_count": F.softplus(raw[:, 0]) + floor,
+                "dispersion": self.dispersion().expand(raw.shape[0]),
+            }
+        if self.distribution == "SmoothedNegativeBinomial":
+            return {
+                "mean_count": F.softplus(raw[:, 0]) + floor,
                 "dispersion": F.softplus(raw[:, 1]) + floor,
             }
         return {

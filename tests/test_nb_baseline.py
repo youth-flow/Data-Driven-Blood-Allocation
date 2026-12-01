@@ -59,5 +59,5 @@ def test_nb_architecture_is_frozen():
 
 def test_nb_config_freezes_exact_optimizer_budget():
     config = yaml.safe_load((ROOT / "QR" / "NB" / "configs" / "main.yaml").read_text(encoding="utf-8"))
-    assert config["method"] == "NB"
+    assert config["method"] == "PTO"
     assert config["training"]["max_steps"] == 800

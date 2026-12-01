@@ -7,12 +7,16 @@ METHODS = (
     "SAA",
     "wSAA",
     "Set-ETO",
+    "Set-PTO",
     "DAT",
     "LQR",
     "GBQR",
     "DeepQR",
+    "Set-QR",
     "NB",
+    "PTO",
 )
+METHOD_ALIASES = {"NB": "PTO", "Set-ETO": "Set-PTO"}
 FOLDS = ("study2019_2020",)
 
 
@@ -84,7 +88,7 @@ def model_config(config, method):
         raise ValueError("Unknown method")
     if "model_configs" in config:
         selected = load_config(config["model_configs"][base_method])
-        if selected.get("method") != base_method:
+        if selected.get("method") != METHOD_ALIASES.get(base_method, base_method):
             raise ValueError("Model configuration belongs to a different method")
         for key in ("data_root", "output_root", "seed", "taus", "targets"):
             selected[key] = deepcopy(config[key])
@@ -100,6 +104,6 @@ def model_config(config, method):
             selected["loss"]["taus"] = list(selected["taus"])
     else:
         selected = deepcopy(config)
-        if selected.get("method", base_method) != base_method:
+        if selected.get("method", base_method) != METHOD_ALIASES.get(base_method, base_method):
             raise ValueError("Model configuration belongs to a different method")
     return smoke_config(selected) if config.get("_smoke") else selected

@@ -32,6 +32,7 @@ MODEL_DIRS = (
     "QR/LQR",
     "QR/GBQR",
     "QR/DeepQR",
+    "QR/SetQR",
     "QR/NB",
 )
 ROOT_FILES |= {"ETO/README.md", "SAA/README.md", "QR/README.md"}

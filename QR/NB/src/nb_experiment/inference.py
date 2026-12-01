@@ -1,4 +1,4 @@
-"""Artifact inference for the fixed-state NB baseline."""
+"""Artifact inference for fixed-dimensional PTO."""
 
 from dat_study.runtime import seed_everything
 from dat_study.tabular import PsiFeatures
@@ -12,7 +12,7 @@ def predict_artifact(state, data, config):
         or float(state.get("demand_unit", 0)) != float(config["nb"]["demand_unit"])
         or int(state.get("input_dimension", -1)) != 23
     ):
-        raise ValueError("Incompatible NB artifact")
+        raise ValueError("Incompatible PTO artifact")
     seed_everything(config["seed"])
     features = PsiFeatures().fit(data)
     model = _new_model(data, config)

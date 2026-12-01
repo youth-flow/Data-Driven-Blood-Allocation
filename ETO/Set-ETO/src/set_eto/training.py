@@ -1,4 +1,4 @@
-"""Set-ETO training, validation selection and prediction."""
+"""Set-PTO negative-binomial training and prediction."""
 
 from math import cos, pi
 
@@ -103,32 +103,58 @@ def fit_daily(model, kind, training, data, config, epochs, validation=None):
         else:
             best_epoch = epoch + 1
         history.append(row)
-        if validation is not None and stale >= config["training"]["patience"]:
+        patience = settings.get("patience")
+        if validation is not None and patience is not None and stale >= int(patience):
             break
         if max_steps is not None and global_step >= max_steps:
             break
     if max_steps is not None and global_step != max_steps:
-        raise RuntimeError(f"Set-ETO produced {global_step} optimizer steps; expected {max_steps}")
+        raise RuntimeError(f"Set-PTO produced {global_step} optimizer steps; expected {max_steps}")
     if state is not None:
         model.load_state_dict(state)
     return {"epochs": best_epoch, "optimizer_steps": global_step, "history": history}
 
 
 def new_model(data, config):
+    demand_unit = float(config["set_eto"]["demand_unit"])
+    counts = data.daily_split("train").D.to_numpy(float) / demand_unit
+    rounded = np.rint(counts)
+    if not np.allclose(counts, rounded, rtol=0.0, atol=1e-8):
+        raise ValueError("Set-PTO demand does not lie on the configured unit grid")
+    mean = max(float(rounded.mean()), 1e-3)
+    variance = float(rounded.var(ddof=1)) if len(rounded) > 1 else mean
+    dispersion = max(mean * mean / max(variance - mean, mean * 1e-3), 1e-3)
     return DeepSetsDistribution(
         len(data.order_num_cols),
         len(data.day_cols) + 1,
         data.cardinalities,
         config["set_eto"],
         config["set_eto"]["distribution"],
+        initial_mean=mean,
+        initial_dispersion=dispersion,
     ).to(device_for(config))
 
 
 def fit_predict(data, config, recipe=None):
-    if config["set_eto"]["distribution"] != "HurdleGamma":
-        raise ValueError("The current P1 protocol fixes DeepSets-ETO to HurdleGamma")
-    training, evaluation, validation, epochs = prepare_fit(data, config, recipe)
+    if config["set_eto"]["distribution"] != "NegativeBinomial":
+        raise ValueError("Set-PTO is fixed to NegativeBinomial")
+    training, evaluation, _validation, epochs = prepare_fit(data, config, recipe)
     model = new_model(data, config)
-    result = fit_daily(model, "Set-ETO", training, data, config, epochs, validation)
-    prediction = predict(model, "Set-ETO", evaluation, data, config)
-    return prediction, result, {"model_state": cpu_state(model), "metadata": data.metadata()}
+    # Hyperparameters and optimizer budget are frozen a priori, so this first
+    # pass does not select a checkpoint on the 2019 validation outcomes.
+    result = fit_daily(model, "Set-PTO", training, data, config, epochs, None)
+    prediction = predict(model, "Set-PTO", evaluation, data, config)
+    result.update(
+        {
+            "distribution": "negative_binomial_nb2",
+            "demand_unit": float(config["set_eto"]["demand_unit"]),
+            "dispersion": float(model.dispersion().detach().cpu()),
+        }
+    )
+    return prediction, result, {
+        "model_state": cpu_state(model),
+        "metadata": data.metadata(),
+        "distribution": "NegativeBinomial",
+        "demand_unit": float(config["set_eto"]["demand_unit"]),
+        "dispersion": float(model.dispersion().detach().cpu()),
+    }

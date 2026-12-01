@@ -1,3 +1,3 @@
-# ETO
+# PTO
 
-当前分支只保留 P1 使用的 `Set-ETO`，结果表中记为 `DeepSets-ETO`。统一入口为根目录 `scripts/run_new_study.py`。
+分布式 predict-then-optimize 基线固定使用 NB2：`PTO` 使用 23 维固定向量，`Set-PTO` 使用患者集合与日级状态。

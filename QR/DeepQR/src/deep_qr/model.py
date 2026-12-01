@@ -1,51 +1,50 @@
+"""Fixed-dimensional neural quantile regression."""
+
+from __future__ import annotations
+
 import math
+
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 
-def mlp(input_dim, widths, output_dim, dropout):
-    layers = []
-    for width in widths:
-        layers.extend([nn.Linear(input_dim, width), nn.ReLU(), nn.Dropout(dropout)])
-        input_dim = width
-    return nn.Sequential(*layers, nn.Linear(input_dim, output_dim))
+def _inverse_softplus(value: float) -> float:
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("Quantile initialization must be finite and positive")
+    return value if value > 20.0 else math.log(math.expm1(value))
 
 
-class DeepSetsQuantiles(nn.Module):
-    def __init__(self, metadata, config, initial):
+class FixedQuantileMLP(nn.Module):
+    """The frozen 23-64-32 MLP used by DeepQR."""
+
+    def __init__(self, input_dim: int, config, initial):
         super().__init__()
         settings = config["deep_qr"]
-        sizes = [
-            min(settings["embedding_dim_cap"], max(2, math.ceil(c**0.25 * 2)))
-            for c in metadata["order_cat_cardinalities"]
-        ]
-        self.embeddings = nn.ModuleList(
-            [nn.Embedding(c, s, padding_idx=0) for c, s in zip(metadata["order_cat_cardinalities"], sizes)]
-        )
-        patient, day = settings["patient_hidden_dims"], settings["day_hidden_dims"]
-        dropout = settings["dropout"]
-        self.phi = mlp(metadata["order_num_dim"] + sum(sizes), patient[:-1], patient[-1], dropout)
-        self.day_encoder = mlp(metadata["day_num_dim"] + 1, day[:-1], day[-1], dropout)
-        self.head = mlp(patient[-1] + day[-1], settings["head_hidden_dims"], len(initial), dropout)
-        self.upper = float(settings["output_upper_bound"])
-        nn.init.normal_(self.head[-1].weight, std=0.01)
-        nn.init.constant_(self.head[-1].bias, min(float(initial[0]), self.upper / 2))
-        self.register_buffer("inventory_mean", torch.tensor(metadata["inventory_mean"]))
-        self.register_buffer("inventory_std", torch.tensor(metadata["inventory_std"]))
-        self.inventory_position = metadata.get("inventory_position", "end")
+        widths = [int(value) for value in settings["hidden_dims"]]
+        if int(input_dim) != 23 or widths != [64, 32]:
+            raise ValueError("DeepQR requires the frozen 23-64-32 architecture")
+        dropout = float(settings.get("dropout", 0.0))
+        layers: list[nn.Module] = []
+        previous = int(input_dim)
+        for width in widths:
+            layers.extend([nn.Linear(previous, width), nn.ReLU()])
+            if dropout:
+                layers.append(nn.Dropout(dropout))
+            previous = width
+        self.encoder = nn.Sequential(*layers)
+        self.head = nn.Linear(previous, len(initial))
+        self.minimum = float(settings.get("minimum_parameter", 1e-6))
+        if self.minimum <= 0:
+            raise ValueError("DeepQR minimum parameter must be positive")
+        nn.init.zeros_(self.head.weight)
+        with torch.no_grad():
+            self.head.bias.copy_(torch.tensor([_inverse_softplus(value) for value in initial]))
 
-    def forward(self, batch):
-        embedded = [layer(batch["order_cat"][:, :, j]) for j, layer in enumerate(self.embeddings)]
-        tokens = self.phi(torch.cat([batch["order_num"], *embedded], dim=-1))
-        mask = batch["order_mask"].to(tokens.dtype)
-        pooled = (tokens * mask.unsqueeze(-1)).sum(dim=1) / mask.sum(dim=1, keepdim=True).clamp_min(1.0)
-        if "day_features" in batch:
-            day_input = batch["day_features"]
-        else:
-            inventory = (batch["inventory"] - self.inventory_mean) / self.inventory_std
-            day_input = torch.cat([batch["day_num"], inventory[:, None]], dim=-1)
-        day = self.day_encoder(day_input)
-        return self.head(torch.cat([pooled, day], dim=-1)).clamp(0.0, self.upper)
+    def forward(self, features):
+        quantiles = F.softplus(self.head(self.encoder(features))) + self.minimum
+        return torch.sort(quantiles, dim=-1).values
 
 
 def quantile_loss(prediction, demand, config):

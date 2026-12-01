@@ -1,4 +1,4 @@
-"""Set-ETO public model interface."""
+"""Set-PTO public model interface."""
 
 from .model import DeepSetsDistribution
 

@@ -1,110 +1,122 @@
+"""Fixed-budget training for the 23-dimensional DeepQR baseline."""
+
+from __future__ import annotations
+
 from math import cos, pi
 
 import numpy as np
 import torch
-from dat_study.runtime import prepare_fit, device_for, loader, to_device, cpu_state, score_prediction
-from .model import DeepSetsQuantiles, quantile_loss
+
+from dat_study.runtime import cpu_state, device_for, prepare_fit
+from dat_study.tabular import PsiFeatures
+
+from .model import FixedQuantileMLP, quantile_loss
+
+
+def _initial_quantiles(data, config):
+    values = np.quantile(data.daily_split("train").D, config["taus"], method="higher")
+    return np.maximum.accumulate(np.maximum(np.asarray(values, dtype=float), 1e-3))
 
 
 def new_model(data, config):
-    initial = np.quantile(data.daily_split("train").D, config["taus"], method="higher")
-    for j in range(len(initial)):
-        initial[j] = max(initial[j], initial[j - 1] + 0.001 if j else 0.001)
-    if initial[-1] > config["deep_qr"]["output_upper_bound"]:
-        raise ValueError("Training quantiles exceed configured output bound")
-    return DeepSetsQuantiles(data.metadata(), config, initial).to(device_for(config))
+    return FixedQuantileMLP(23, config, _initial_quantiles(data, config)).to(device_for(config))
 
 
 @torch.no_grad()
-def predict(model, dataset, config):
+def predict(model, features, config):
     model.eval()
-    return np.concatenate([model(to_device(b, device_for(config))).cpu().numpy() for b in loader(dataset, config)])
+    tensor = torch.as_tensor(features, dtype=torch.float32, device=device_for(config))
+    return model(tensor).cpu().numpy()
+
+
+def _pinball(prediction, demand, taus):
+    residual = np.asarray(demand, dtype=float)[:, None] - np.asarray(prediction, dtype=float)
+    levels = np.asarray(taus, dtype=float)[None, :]
+    return float(np.maximum(levels * residual, (levels - 1.0) * residual).mean())
 
 
 def fit_predict(data, config, recipe=None):
     training, evaluation, validation, epochs = prepare_fit(data, config, recipe)
+    features = PsiFeatures().fit(data)
+    train_x = features.transform(data, training.daily)
+    evaluation_x = features.transform(data, evaluation.daily)
+    validation_x = None if validation is None else features.transform(data, validation.daily)
     model = new_model(data, config)
     settings = config["training"]
-    decay = float(settings["weight_decay"])
     decay_parameters, no_decay_parameters = [], []
     for parameter in model.parameters():
         (decay_parameters if parameter.ndim > 1 else no_decay_parameters).append(parameter)
     optimizer = torch.optim.AdamW(
         [
-            {"params": decay_parameters, "weight_decay": decay},
+            {"params": decay_parameters, "weight_decay": float(settings["weight_decay"])},
             {"params": no_decay_parameters, "weight_decay": 0.0},
         ],
         lr=float(settings["learning_rate"]),
-        betas=tuple(settings.get("betas", (0.9, 0.999))),
-        eps=float(settings.get("eps", 1e-8)),
     )
-    max_steps = settings.get("max_steps")
-    max_steps = int(max_steps) if max_steps is not None else None
+    maximum_steps = int(settings["max_steps"])
+    warmup_steps = min(int(settings["warmup_steps"]), maximum_steps)
     peak_lr = float(settings["learning_rate"])
-    if max_steps is None:
-        warmup_steps, start_lr, minimum_lr = 0, peak_lr, peak_lr
-    else:
-        warmup_steps = min(int(settings.get("warmup_steps", 300)), max(1, max_steps // 4))
-        start_lr = float(settings.get("warmup_start_lr", 3e-5))
-        minimum_lr = float(settings.get("minimum_lr", 3e-5))
+    minimum_lr = float(settings["minimum_lr"])
+    warmup_start = float(settings["warmup_start_lr"])
 
     def learning_rate(step):
-        if max_steps is None:
-            return peak_lr
         if warmup_steps and step < warmup_steps:
-            return start_lr + (peak_lr - start_lr) * step / warmup_steps
-        denominator = max(1, max_steps - warmup_steps - 1)
+            return warmup_start + (peak_lr - warmup_start) * step / warmup_steps
+        denominator = max(1, maximum_steps - warmup_steps - 1)
         progress = min(1.0, max(0.0, (step - warmup_steps) / denominator))
         return minimum_lr + 0.5 * (peak_lr - minimum_lr) * (1.0 + cos(pi * progress))
 
-    best, stale, best_epoch, state, history = -np.inf, 0, 0, None, []
-    global_step = 0
-    for epoch in range(epochs):
+    device = device_for(config)
+    x = torch.as_tensor(train_x, dtype=torch.float32, device=device)
+    y = torch.as_tensor(training.daily.D.to_numpy(float), dtype=torch.float32, device=device)
+    batch_size = int(settings["batch_size"])
+    steps, history = 0, []
+    for epoch in range(int(epochs)):
+        generator = torch.Generator().manual_seed(int(config["seed"]) + epoch)
+        permutation = torch.randperm(len(x), generator=generator)
+        epoch_loss, epoch_rows = 0.0, 0
         model.train()
-        total, count = 0.0, 0
-        for raw in loader(training, config, True, epoch):
-            if max_steps is not None and global_step >= max_steps:
+        for start in range(0, len(x), batch_size):
+            if steps >= maximum_steps:
                 break
-            batch = to_device(raw, device_for(config))
-            lr = learning_rate(global_step)
+            indices = permutation[start : start + batch_size].to(device)
             for group in optimizer.param_groups:
-                group["lr"] = lr
+                group["lr"] = learning_rate(steps)
             optimizer.zero_grad(set_to_none=True)
-            loss = quantile_loss(model(batch), batch["demand"], config)
+            loss = quantile_loss(model(x[indices]), y[indices], config)
             if not torch.isfinite(loss):
-                raise RuntimeError("Nonfinite quantile training loss")
+                raise RuntimeError("Nonfinite DeepQR pinball loss")
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), config["training"]["gradient_clip"])
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(settings["gradient_clip"]))
             optimizer.step()
-            global_step += 1
-            total += float(loss.detach()) * len(batch["demand"])
-            count += len(batch["demand"])
-        row = {
-            "epoch": epoch + 1,
-            "training_loss": total / count,
-            "optimizer_steps": global_step,
-            "learning_rate": learning_rate(max(0, global_step - 1)),
-        }
-        if validation is not None:
-            score = score_prediction(predict(model, validation, config), validation, data, config)
-            row["validation_score"] = score
-            if score > best:
-                best, stale, best_epoch, state = score, 0, epoch + 1, cpu_state(model)
-            else:
-                stale += 1
-        else:
-            best_epoch = epoch + 1
-        history.append(row)
-        if validation is not None and stale >= config["training"]["patience"]:
+            rows = len(indices)
+            epoch_loss += float(loss.detach()) * rows
+            epoch_rows += rows
+            steps += 1
+        history.append(
+            {
+                "epoch": epoch + 1,
+                "training_pinball": epoch_loss / max(1, epoch_rows),
+                "optimizer_steps": steps,
+                "learning_rate": learning_rate(max(0, steps - 1)),
+            }
+        )
+        if steps >= maximum_steps:
             break
-        if max_steps is not None and global_step >= max_steps:
-            break
-    if max_steps is not None and global_step != max_steps:
-        raise RuntimeError(f"DeepQR produced {global_step} optimizer steps; expected {max_steps}")
-    if state is not None:
-        model.load_state_dict(state)
-    return (
-        predict(model, evaluation, config),
-        {"epochs": best_epoch, "optimizer_steps": global_step, "history": history},
-        {"model_state": cpu_state(model)},
-    )
+    if steps != maximum_steps:
+        raise RuntimeError(f"DeepQR produced {steps} optimizer steps; expected {maximum_steps}")
+    validation_pinball = None
+    if validation is not None:
+        validation_pinball = _pinball(
+            predict(model, validation_x, config), validation.daily.D.to_numpy(float), config["taus"]
+        )
+    result = {
+        "epochs": len(history),
+        "optimizer_steps": steps,
+        "history": history,
+        "validation_pinball": validation_pinball,
+        "input_dimension": 23,
+        "architecture": [23, 64, 32, len(config["taus"])],
+    }
+    artifact = {"model_state": cpu_state(model), "input_dimension": 23}
+    return predict(model, evaluation_x, config), result, artifact
