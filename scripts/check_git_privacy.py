@@ -21,6 +21,8 @@ MODEL_DIRS = (
     "Set-ETO",
     "synthetic",
     "MECH-DGP",
+    "H-PTO",
+    "H-PTO",
     "Historical-Receipt",
     "SAA/SAA",
     "SAA/wSAA",

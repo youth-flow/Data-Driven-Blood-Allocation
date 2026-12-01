@@ -19,6 +19,8 @@ training:
   threads: 4
   num_workers: 0
 nb:
+  input_dimension: 22
+  inventory_enters_model: false
   hidden_dims: [64, 32]
   dropout: 0.0
   demand_unit: 0.5

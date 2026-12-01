@@ -14,6 +14,7 @@ import json
 import numpy as np
 import pandas as pd
 import torch
+import yaml
 
 from .config import load_config
 from .data import FoldData
@@ -34,6 +35,8 @@ BASELINE_CONFIGS = {
     "Set-ETO": "ETO/Set-ETO/configs/main.yaml",
 }
 STOCHASTIC_BASELINES = {"wSAA", "DeepQR", "NB", "Set-ETO"}
+HPTO_CONFIG = "H-PTO/configs/main.yaml"
+HPTO_ARTIFACT = "outputs/new/artifacts/hpto_train2013_2018_b0_gh11.npz"
 
 
 def _path(value):
@@ -995,6 +998,287 @@ def run_iid_nb(config, smoke=False):
     return output
 
 
+def _hpto_protocol():
+    """Load and fail closed on the frozen rank-zero H-PTO protocol."""
+
+    path = _path(HPTO_CONFIG)
+    selected = yaml.safe_load(path.read_text(encoding="utf-8"))
+    expected_contract = {
+        "patient_dimension": 17,
+        "row_day_dimension": 22,
+        "input_dimension": 39,
+        "inventory_enters_model": False,
+        "bilinear_hurdle_rank": 0,
+        "bilinear_amount_rank": 0,
+        "row_context": "calendar5_complete_set_leave_one_out9_history8",
+    }
+    expected_prediction = {"draws": 2048, "chunk_paths": 256, "seed": 20261202}
+    if (
+        selected.get("method") != "H-PTO"
+        or selected.get("contract") != expected_contract
+        or selected.get("prediction") != expected_prediction
+        or int(selected.get("fit", {}).get("nodes", -1)) != 11
+        or int(selected.get("fit", {}).get("validation_nodes", -1)) != 15
+    ):
+        raise ValueError("H-PTO configuration differs from the frozen 17+22 rank-zero protocol")
+    return selected, path
+
+
+def _completed_iid_hpto(output, config, data, hpto_config_path, hpto_artifact_path):
+    """Accept an existing exploratory result only when every frozen hash still matches."""
+
+    manifest_path = output / "manifest.json"
+    if not manifest_path.is_file():
+        return False
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    calibration_path = _path(config["mech"]["calibration_artifact"])
+    legacy_source = _path(config["output"]["root"]) / "real" / "iid-mdcev-saa"
+    legacy_manifest = legacy_source / "manifest.json"
+    legacy_daily = legacy_source / "daily_quantiles.csv"
+    if (
+        not manifest.get("complete")
+        or manifest.get("group") != "iid-hpto"
+        or manifest.get("config_hash") != config.get("_meta", {}).get("config_hash")
+        or manifest.get("data_identity") != data.identity
+        or manifest.get("hpto_config_sha256") != sha256(hpto_config_path)
+        or manifest.get("hpto_artifact_sha256") != sha256(hpto_artifact_path)
+        or not calibration_path.is_file()
+        or manifest.get("hpto_calibration_sha256") != sha256(calibration_path)
+        or manifest.get("nb_config_sha256") != sha256(_path(BASELINE_CONFIGS["NB"]))
+        or not legacy_manifest.is_file()
+        or not legacy_daily.is_file()
+        or manifest.get("source_iid_mdcev_manifest_sha256") != sha256(legacy_manifest)
+        or manifest.get("source_iid_mdcev_daily_quantiles_sha256") != sha256(legacy_daily)
+    ):
+        return False
+    artifacts = manifest.get("artifacts", {})
+    if not artifacts:
+        return False
+    for name, expected in artifacts.items():
+        path = output / name
+        if not path.is_file() or sha256(path) != expected:
+            return False
+    return True
+
+
+def run_iid_hpto(config, smoke=False):
+    """Evaluate H-PTO against freshly fitted NB-22, SAA, and legacy MDCEV.
+
+    H-PTO and NB obey the inventory-free demand-prediction contract.  The old
+    MDCEV path is loaded only as a labeled legacy diagnostic because hospital
+    inventory enters its resource constraint.  No patient-level artifact is
+    written by this runner.
+    """
+
+    if bool(smoke) != _is_smoke_runtime(config):
+        raise ValueError("Smoke H-PTO evaluation must use the isolated smoke output namespace")
+    data = FoldData(_path(config["data"]["processed_root"]) / config["data"]["fold"])
+    _validate_real_fold(config, data)
+    hpto_config, hpto_config_path = _hpto_protocol()
+    hpto_artifact_path = _path(HPTO_ARTIFACT)
+    if not hpto_artifact_path.is_file():
+        raise FileNotFoundError("Fit the frozen 2013--2018 H-PTO artifact before iid-hpto evaluation")
+    output = _path(config["output"]["root"]) / "real" / "iid-hpto"
+    if output.exists():
+        if _completed_iid_hpto(output, config, data, hpto_config_path, hpto_artifact_path):
+            return output
+        raise ValueError(f"Incomplete or incompatible H-PTO output exists: {output}")
+    output.mkdir(parents=True)
+
+    from hpto import HPTOMLEFit
+    from .hpto_pto import predict_hpto_pto
+
+    fitted = HPTOMLEFit.load(hpto_artifact_path)
+    if (
+        not fitted.diagnostics.get("converged")
+        or int(fitted.diagnostics.get("nodes", -1)) != int(hpto_config["fit"]["nodes"])
+        or int(fitted.diagnostics.get("validation_nodes", -1))
+        != int(hpto_config["fit"]["validation_nodes"])
+    ):
+        raise ValueError("H-PTO artifact is not the converged GH-11/GH-15 fit")
+
+    daily = data.daily_split("test").sort_values("decision_day", kind="stable").reset_index(drop=True)
+    train_demand = data.daily_split("train").D.to_numpy(float)
+    tau, target = _single_tau_target(config)
+    prediction = hpto_config["prediction"]
+    hpto_draws = 16 if smoke else int(prediction["draws"])
+    hpto_values = predict_hpto_pto(
+        data,
+        _path(config["mech"]["calibration_artifact"]),
+        fitted,
+        tau=tau,
+        draws=hpto_draws,
+        chunk_paths=int(prediction["chunk_paths"]),
+        seed=int(prediction["seed"]),
+    ).T
+
+    seeds = [int(seed) for seed in config["dat"]["seeds"]]
+    nb_values, training_records = [], []
+    cell = {"label": "NB", "kind": "baseline", "backend": "NB"}
+    for seed in seeds:
+        values, training, artifact = _fit_cell(cell, config, data, seed, smoke)
+        values = np.asarray(values, dtype=float)
+        if values.shape != (len(daily),) or not np.isfinite(values).all() or (values < 0).any():
+            raise ValueError("NB-22 returned invalid or misaligned test quantiles")
+        nb_values.append(values)
+        fit_dir = output / "fits" / "NB" / str(seed)
+        fit_dir.mkdir(parents=True)
+        save_json(fit_dir / "training.json", training)
+        record = {"method": "NB", "seed": seed}
+        if artifact is not None:
+            artifact_path = fit_dir / "artifact.pt"
+            torch.save(artifact, artifact_path)
+            record["artifact_sha256"] = sha256(artifact_path)
+        training_records.append(record)
+    nb_values = np.vstack(nb_values)
+
+    saa_value = higher_quantile(train_demand, tau)
+    saa = np.full((1, len(daily)), saa_value, dtype=float)
+    provenance = _mdcev_provenance(config)
+    mdcev, reuse = _reuse_frozen_iid_mdcev(config, data, daily, provenance)
+    legacy_label = "MDCEV-PTO (legacy)"
+    predictions = {"H-PTO": hpto_values, "NB": nb_values, legacy_label: mdcev, "SAA": saa}
+
+    quantile_columns = {"decision_day": daily.decision_day, "H-PTO": hpto_values[0]}
+    for index, seed in enumerate(seeds):
+        quantile_columns[f"NB__seed_{seed}"] = nb_values[index]
+    quantile_columns[legacy_label] = mdcev[0]
+    quantile_columns["SAA"] = saa[0]
+    pd.DataFrame(quantile_columns).to_csv(output / "daily_quantiles.csv", index=False)
+
+    method_seeds = {
+        "H-PTO": [int(prediction["seed"])],
+        "NB": seeds,
+        legacy_label: [int(config["mech"]["seed"])],
+        "SAA": [int(config["seed"])],
+    }
+    seed_metrics = []
+    for method, values in predictions.items():
+        for seed, values_for_seed in zip(method_seeds[method], values):
+            result = evaluate(
+                values_for_seed[:, None],
+                daily.D.to_numpy(float),
+                daily.It.to_numpy(float),
+                train_demand,
+                [tau],
+                [target],
+            )[0]
+            seed_metrics.append(
+                {
+                    "method": method,
+                    "seed": seed,
+                    "MeanCost": result["MeanCost"],
+                    f"Coverage_{tau:g}": result["coverage"],
+                    f"SL_{target:g}": result["SL_G"],
+                    "Pinball": result["pinball"],
+                    "P_vs_SAA": result["P"],
+                    "mean_allocation": result["mean_q"],
+                    "zero_allocation_share": result["binding_share"],
+                    "test_days": result["days"],
+                }
+            )
+    seed_frame = pd.DataFrame(seed_metrics)
+    seed_frame.to_csv(output / "seed_metrics.csv", index=False)
+    metric_columns = [
+        "MeanCost",
+        f"Coverage_{tau:g}",
+        f"SL_{target:g}",
+        "Pinball",
+        "P_vs_SAA",
+        "mean_allocation",
+        "zero_allocation_share",
+    ]
+    summary = []
+    for method, frame in seed_frame.groupby("method", sort=False):
+        row = {"method": method, "seeds": len(frame), "test_days": int(frame["test_days"].iloc[0])}
+        for metric in metric_columns:
+            row[metric] = float(frame[metric].mean())
+            row[f"{metric}_seed_sd"] = float(frame[metric].std(ddof=1)) if len(frame) > 1 else 0.0
+        summary.append(row)
+    pd.DataFrame(summary).to_csv(output / "summary.csv", index=False)
+
+    bootstrap = config["evaluation"]["bootstrap"]
+    common = dict(
+        demand=daily.D.to_numpy(float),
+        inventory=daily.It.to_numpy(float),
+        training_demand=train_demand,
+        tau=tau,
+        target=target,
+        replicates=100 if smoke else int(bootstrap["replicates"]),
+    )
+    for block_days, suffix, block_seed in (
+        (int(bootstrap["block_days"]), "7d", int(config["seed"])),
+        (int(bootstrap["robustness_block_days"]), "14d", int(config["seed"]) + 1),
+    ):
+        versus_saa = paired_moving_block_bootstrap(
+            predictions, "SAA", block_days=block_days, seed=block_seed, **common
+        )
+        pd.DataFrame(versus_saa).to_csv(output / f"paired_block_bootstrap_vs_saa_{suffix}.csv", index=False)
+        versus_nb = paired_moving_block_bootstrap(
+            {"H-PTO": hpto_values, "NB": nb_values},
+            "NB",
+            block_days=block_days,
+            seed=block_seed + 10,
+            **common,
+        )
+        pd.DataFrame(versus_nb).to_csv(
+            output / f"paired_block_bootstrap_hpto_vs_nb_{suffix}.csv", index=False
+        )
+        versus_mdcev = paired_moving_block_bootstrap(
+            {"H-PTO": hpto_values, legacy_label: mdcev},
+            legacy_label,
+            block_days=block_days,
+            seed=block_seed + 20,
+            **common,
+        )
+        pd.DataFrame(versus_mdcev).to_csv(
+            output / f"paired_block_bootstrap_hpto_vs_mdcev_legacy_{suffix}.csv", index=False
+        )
+
+    save_json(output / "seed_runs.json", training_records)
+    save_json(
+        output / "fits" / "H-PTO" / "training.json",
+        {"diagnostics": fitted.diagnostics, "provenance": fitted.provenance},
+    )
+    save_json(
+        output / "manifest.json",
+        {
+            "complete": True,
+            "group": "iid-hpto",
+            "evaluation_status": "post_unblinding_exploratory",
+            "config_hash": config.get("_meta", {}).get("config_hash"),
+            "data_identity": data.identity,
+            "training_period": [str(config["data"]["train_start"]), str(config["data"]["train_end"])],
+            "validation_used": False,
+            "evaluation_period": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
+            "methods": ["H-PTO", "NB", legacy_label, "SAA"],
+            "inventory_free_predictors": ["H-PTO", "NB", "SAA"],
+            "legacy_methods": [legacy_label],
+            "legacy_mdcev_note": "Inventory enters the hospital resource constraint; legacy context only.",
+            "hpto_config": str(hpto_config_path),
+            "hpto_config_sha256": sha256(hpto_config_path),
+            "hpto_artifact": str(hpto_artifact_path),
+            "hpto_artifact_sha256": sha256(hpto_artifact_path),
+            "hpto_calibration_sha256": sha256(_path(config["mech"]["calibration_artifact"])),
+            "hpto_draws": hpto_draws,
+            "hpto_chunk_paths": int(prediction["chunk_paths"]),
+            "hpto_prediction_seed": int(prediction["seed"]),
+            "nb_seeds": seeds,
+            "nb_config": str(_path(BASELINE_CONFIGS["NB"])),
+            "nb_config_sha256": sha256(_path(BASELINE_CONFIGS["NB"])),
+            "saa_training_quantile": saa_value,
+            **reuse,
+            **{f"legacy_{key}": value for key, value in provenance.items()},
+            "artifacts": {
+                str(path.relative_to(output)): sha256(path)
+                for path in output.rglob("*")
+                if path.is_file() and path.name != "manifest.json"
+            },
+        },
+    )
+    return output
+
+
 def summarize_real_study(config, run):
     """Return a compact summary for one completed P1/P2/P3 directory."""
     requested = Path(run)
@@ -1014,7 +1298,20 @@ def summarize_real_study(config, run):
         "test_days": int(summary["test_days"].iloc[0]),
         "summary": str(directory / "summary.csv"),
     }
-    if manifest["group"] == "iid-nb":
+    if manifest["group"] == "iid-hpto":
+        result.update(
+            bootstrap_vs_saa_7d=str(directory / "paired_block_bootstrap_vs_saa_7d.csv"),
+            bootstrap_vs_saa_14d=str(directory / "paired_block_bootstrap_vs_saa_14d.csv"),
+            bootstrap_hpto_vs_nb_7d=str(directory / "paired_block_bootstrap_hpto_vs_nb_7d.csv"),
+            bootstrap_hpto_vs_nb_14d=str(directory / "paired_block_bootstrap_hpto_vs_nb_14d.csv"),
+            bootstrap_hpto_vs_mdcev_legacy_7d=str(
+                directory / "paired_block_bootstrap_hpto_vs_mdcev_legacy_7d.csv"
+            ),
+            bootstrap_hpto_vs_mdcev_legacy_14d=str(
+                directory / "paired_block_bootstrap_hpto_vs_mdcev_legacy_14d.csv"
+            ),
+        )
+    elif manifest["group"] == "iid-nb":
         result.update(
             bootstrap_vs_saa_7d=str(directory / "paired_block_bootstrap_vs_saa_7d.csv"),
             bootstrap_vs_saa_14d=str(directory / "paired_block_bootstrap_vs_saa_14d.csv"),
@@ -1036,6 +1333,7 @@ __all__ = [
     "experiment_plan",
     "run_bridge_pretrain",
     "run_iid_baselines",
+    "run_iid_hpto",
     "run_iid_nb",
     "run_real_group",
     "summarize_real_study",

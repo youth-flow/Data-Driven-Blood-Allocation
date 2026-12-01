@@ -51,8 +51,11 @@ class NegativeBinomialMLP(nn.Module):
         super().__init__()
         settings = config["nb"]
         widths = [int(value) for value in settings["hidden_dims"]]
-        if int(input_dim) != 23 or widths != [64, 32]:
-            raise ValueError("NB requires the frozen 23-64-32 architecture")
+        configured_dim = int(settings["input_dimension"])
+        if settings.get("inventory_enters_model") is not False:
+            raise ValueError("NB must exclude opening inventory from prediction")
+        if int(input_dim) != configured_dim or configured_dim != 22 or widths != [64, 32]:
+            raise ValueError("NB requires the frozen 22-64-32 architecture")
         layers = []
         previous = int(input_dim)
         dropout = float(settings.get("dropout", 0.0))

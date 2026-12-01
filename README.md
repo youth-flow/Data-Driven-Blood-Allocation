@@ -17,6 +17,7 @@ python scripts/run_new_study.py bridge --stage generate
 python scripts/run_new_study.py bridge --stage pretrain
 python scripts/run_new_study.py real --group iid-mdcev-saa
 python scripts/run_new_study.py real --group iid-nb
+python scripts/run_new_study.py real --group iid-hpto
 python scripts/run_new_study.py real --group all
 ```
 
