@@ -79,6 +79,7 @@ def test_new_study_config_defines_p1_p2_p3_and_two_service_metrics():
         "DAT",
         "MDCEV-PTO",
         "SAA",
+        "NB",
         "wSAA",
         "LQR",
         "GBQR",
@@ -153,6 +154,10 @@ def test_new_study_config_rejects_design_drift(mutate, message):
         (
             ["real", "--group", "iid-mdcev-saa"],
             {"command": "real", "protocols": ["IID-MDCEV-SAA"]},
+        ),
+        (
+            ["real", "--group", "iid-nb"],
+            {"command": "real", "protocols": ["IID-NB-MDCEV-SAA-EXPLORATORY"]},
         ),
         (["summarize", "--run", "paper"], {"command": "summarize", "run": "paper"}),
     ],

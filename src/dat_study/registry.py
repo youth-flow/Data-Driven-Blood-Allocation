@@ -12,6 +12,7 @@ PACKAGES = {
     "LQR": "lqr_experiment",
     "GBQR": "gbqr_experiment",
     "DeepQR": "deep_qr",
+    "NB": "nb_experiment",
 }
 
 MODEL_PATHS = {
@@ -22,6 +23,7 @@ MODEL_PATHS = {
     "LQR": "QR/LQR",
     "GBQR": "QR/GBQR",
     "DeepQR": "QR/DeepQR",
+    "NB": "QR/NB",
 }
 
 

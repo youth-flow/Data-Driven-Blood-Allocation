@@ -41,6 +41,7 @@ EXPECTED_COMPARISON = (
     "DAT",
     "MDCEV-PTO",
     "SAA",
+    "NB",
     "wSAA",
     "LQR",
     "GBQR",

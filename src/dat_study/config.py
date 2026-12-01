@@ -11,6 +11,7 @@ METHODS = (
     "LQR",
     "GBQR",
     "DeepQR",
+    "NB",
 )
 FOLDS = ("study2019_2020",)
 

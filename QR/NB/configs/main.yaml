@@ -1,0 +1,25 @@
+schema_version: 2
+seed: 42
+taus: [0.9]
+targets: [280]
+method: NB
+data_root: ../../../Data/processed_study2019_2020
+output_root: ../../../outputs/new
+training:
+  epochs: 24
+  max_steps: 800
+  batch_size: 64
+  learning_rate: 0.001
+  minimum_lr: 0.0001
+  warmup_steps: 80
+  warmup_start_lr: 0.00001
+  weight_decay: 0.0001
+  gradient_clip: 1.0
+  device: auto
+  threads: 4
+  num_workers: 0
+nb:
+  hidden_dims: [64, 32]
+  dropout: 0.0
+  demand_unit: 0.5
+  minimum_parameter: 0.000001

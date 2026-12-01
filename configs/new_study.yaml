@@ -129,6 +129,7 @@ groups:
     - DAT
     - MDCEV-PTO
     - SAA
+    - NB
     - wSAA
     - LQR
     - GBQR

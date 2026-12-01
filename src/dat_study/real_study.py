@@ -30,9 +30,10 @@ BASELINE_CONFIGS = {
     "LQR": "QR/LQR/configs/main.yaml",
     "GBQR": "QR/GBQR/configs/main.yaml",
     "DeepQR": "QR/DeepQR/configs/main.yaml",
+    "NB": "QR/NB/configs/main.yaml",
     "Set-ETO": "ETO/Set-ETO/configs/main.yaml",
 }
-STOCHASTIC_BASELINES = {"wSAA", "DeepQR", "Set-ETO"}
+STOCHASTIC_BASELINES = {"wSAA", "DeepQR", "NB", "Set-ETO"}
 
 
 def _path(value):
@@ -744,6 +745,256 @@ def run_iid_baselines(config, smoke=False):
     return output
 
 
+def _reuse_frozen_iid_mdcev(config, data, daily, provenance):
+    """Load the already-evaluated MDCEV path after strict provenance checks."""
+
+    source = _path(config["output"]["root"]) / "real" / "iid-mdcev-saa"
+    manifest_path = source / "manifest.json"
+    quantiles_path = source / "daily_quantiles.csv"
+    if not manifest_path.is_file() or not quantiles_path.is_file():
+        raise FileNotFoundError("Run real --group iid-mdcev-saa before the exploratory NB comparison")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not manifest.get("complete") or manifest.get("group") != "iid-mdcev-saa":
+        raise ValueError("The frozen IID MDCEV source is incomplete or has the wrong role")
+    expected_period = [str(config["data"]["test_start"]), str(config["data"]["test_end"])]
+    if (
+        manifest.get("data_identity") != data.identity
+        or manifest.get("evaluation_period") != expected_period
+        or int(manifest.get("draws", -1)) != int(config["mech"]["conditional_draws"])
+    ):
+        raise ValueError("The frozen IID MDCEV source uses a different data period or simulation budget")
+    recorded_hash = manifest.get("artifacts", {}).get("daily_quantiles.csv")
+    quantiles_hash = sha256(quantiles_path)
+    if recorded_hash != quantiles_hash:
+        raise ValueError("The frozen IID MDCEV daily predictions fail their manifest hash")
+
+    path_independent_fields = (
+        "mdcev_artifact_sha256",
+        "mdcev_rank",
+        "phi_day_dimension",
+        "inventory_enters_phi",
+        "outside_good",
+        "hospital_target_inventory",
+        "patient_allocation_cap",
+        "gamma_intercept_mode",
+        "gamma_intercept_source",
+        "gamma_intercept_anchor",
+        "gamma_anchor_source",
+        "selection_metric",
+        "selection_period",
+        "error_scale",
+        "gumbel_scale_mode",
+        "gumbel_scale",
+        "day_shock_scale_mode",
+        "day_shock_scale",
+        "day_shock_variance",
+        "gauss_hermite_nodes",
+        "quadrature_check_nodes",
+        "calibration_fingerprint",
+    )
+    for field in path_independent_fields:
+        expected, observed = provenance.get(field), manifest.get(field)
+        try:
+            matches = (
+                np.isclose(float(observed), expected, rtol=0.0, atol=1e-12)
+                if isinstance(expected, float)
+                else observed == expected
+            )
+        except (TypeError, ValueError):
+            matches = False
+        if not matches:
+            raise ValueError(f"The frozen IID MDCEV source has incompatible provenance: {field}")
+
+    frame = pd.read_csv(quantiles_path, parse_dates=["decision_day"])
+    if list(frame.columns) != ["decision_day", "MDCEV-PTO", "SAA"]:
+        raise ValueError("The frozen IID MDCEV prediction schema is incompatible")
+    expected_days = daily.decision_day.reset_index(drop=True)
+    if (
+        len(frame) != len(expected_days)
+        or frame.decision_day.duplicated().any()
+        or not frame.decision_day.reset_index(drop=True).equals(expected_days)
+    ):
+        raise ValueError("The frozen IID MDCEV predictions do not align exactly to the test days")
+    values = frame["MDCEV-PTO"].to_numpy(float)
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError("The frozen IID MDCEV predictions are invalid")
+    return values[None, :], {
+        "reused_mdcev": True,
+        "source_iid_mdcev_directory": str(source),
+        "source_iid_mdcev_manifest_sha256": sha256(manifest_path),
+        "source_iid_mdcev_daily_quantiles_sha256": quantiles_hash,
+    }
+
+
+def run_iid_nb(config, smoke=False):
+    """Fit the fixed-input NB baseline and compare it with SAA and MDCEV-PTO.
+
+    NB is fitted independently for the five frozen real-data seeds using only
+    the 2013--2018 training split.  The 2019 validation split is not consumed.
+    Since this comparator was introduced after the 2020 test was unblinded,
+    its manifest explicitly labels the exercise as exploratory.
+    """
+
+    if bool(smoke) != _is_smoke_runtime(config):
+        raise ValueError("Smoke NB evaluation must use the isolated smoke output namespace")
+    data = FoldData(_path(config["data"]["processed_root"]) / config["data"]["fold"])
+    _validate_real_fold(config, data)
+    output = _path(config["output"]["root"]) / "real" / "iid-nb"
+    if output.exists():
+        manifest_path = output / "manifest.json"
+        if manifest_path.is_file():
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if existing.get("complete") and existing.get("config_hash") == config.get("_meta", {}).get(
+                "config_hash"
+            ):
+                return output
+        raise ValueError(f"Incomplete or incompatible NB output exists: {output}")
+    output.mkdir(parents=True)
+
+    daily = data.daily_split("test").sort_values("decision_day", kind="stable").reset_index(drop=True)
+    train_demand = data.daily_split("train").D.to_numpy(float)
+    tau, target = _single_tau_target(config)
+    seeds = [int(seed) for seed in config["dat"]["seeds"]]
+    nb_values = []
+    training_records = []
+    cell = {"label": "NB", "kind": "baseline", "backend": "NB"}
+    for seed in seeds:
+        prediction, training, artifact = _fit_cell(cell, config, data, seed, smoke)
+        prediction = np.asarray(prediction, dtype=float)
+        if prediction.shape != (len(daily),) or not np.isfinite(prediction).all() or (prediction < 0).any():
+            raise ValueError("NB returned invalid or misaligned test quantiles")
+        nb_values.append(prediction)
+        fit_dir = output / "fits" / "NB" / str(seed)
+        fit_dir.mkdir(parents=True)
+        save_json(fit_dir / "training.json", training)
+        if artifact is not None:
+            torch.save(artifact, fit_dir / "artifact.pt")
+        training_records.append({"method": "NB", "seed": seed})
+    nb_values = np.vstack(nb_values)
+
+    saa_value = higher_quantile(train_demand, tau)
+    saa = np.full((1, len(daily)), saa_value, dtype=float)
+    mech = config["mech"]
+    provenance = _mdcev_provenance(config)
+    draws = 16 if smoke else int(mech["conditional_draws"])
+    mdcev, reuse = _reuse_frozen_iid_mdcev(config, data, daily, provenance)
+    predictions = {"NB": nb_values, "MDCEV-PTO": mdcev, "SAA": saa}
+
+    quantile_columns = {"decision_day": daily.decision_day}
+    for index, seed in enumerate(seeds):
+        quantile_columns[f"NB__seed_{seed}"] = nb_values[index]
+    quantile_columns["MDCEV-PTO"] = mdcev[0]
+    quantile_columns["SAA"] = saa[0]
+    pd.DataFrame(quantile_columns).to_csv(output / "daily_quantiles.csv", index=False)
+
+    seed_metrics = []
+    method_seeds = {"NB": seeds, "MDCEV-PTO": [int(mech["seed"])], "SAA": [int(config["seed"])]}
+    for method, values in predictions.items():
+        for seed, prediction in zip(method_seeds[method], values):
+            result = evaluate(
+                prediction[:, None],
+                daily.D.to_numpy(float),
+                daily.It.to_numpy(float),
+                train_demand,
+                [tau],
+                [target],
+            )[0]
+            seed_metrics.append(
+                {
+                    "method": method,
+                    "seed": seed,
+                    "MeanCost": result["MeanCost"],
+                    f"Coverage_{tau:g}": result["coverage"],
+                    f"SL_{target:g}": result["SL_G"],
+                    "Pinball": result["pinball"],
+                    "P_vs_SAA": result["P"],
+                    "mean_allocation": result["mean_q"],
+                    "zero_allocation_share": result["binding_share"],
+                    "test_days": result["days"],
+                }
+            )
+    seed_frame = pd.DataFrame(seed_metrics)
+    seed_frame.to_csv(output / "seed_metrics.csv", index=False)
+    metric_columns = [
+        "MeanCost",
+        f"Coverage_{tau:g}",
+        f"SL_{target:g}",
+        "Pinball",
+        "P_vs_SAA",
+        "mean_allocation",
+        "zero_allocation_share",
+    ]
+    summary = []
+    for method, frame in seed_frame.groupby("method", sort=False):
+        row = {"method": method, "seeds": len(frame), "test_days": int(frame["test_days"].iloc[0])}
+        for metric in metric_columns:
+            row[metric] = float(frame[metric].mean())
+            row[f"{metric}_seed_sd"] = float(frame[metric].std(ddof=1)) if len(frame) > 1 else 0.0
+        summary.append(row)
+    pd.DataFrame(summary).to_csv(output / "summary.csv", index=False)
+
+    bootstrap = config["evaluation"]["bootstrap"]
+    common = dict(
+        demand=daily.D.to_numpy(float),
+        inventory=daily.It.to_numpy(float),
+        training_demand=train_demand,
+        tau=tau,
+        target=target,
+        replicates=100 if smoke else int(bootstrap["replicates"]),
+    )
+    for block_days, suffix, block_seed in (
+        (int(bootstrap["block_days"]), "7d", int(config["seed"])),
+        (int(bootstrap["robustness_block_days"]), "14d", int(config["seed"]) + 1),
+    ):
+        versus_saa = paired_moving_block_bootstrap(
+            predictions,
+            "SAA",
+            block_days=block_days,
+            seed=block_seed,
+            **common,
+        )
+        pd.DataFrame(versus_saa).to_csv(output / f"paired_block_bootstrap_vs_saa_{suffix}.csv", index=False)
+        versus_mdcev = paired_moving_block_bootstrap(
+            {"NB": nb_values, "MDCEV-PTO": mdcev},
+            "MDCEV-PTO",
+            block_days=block_days,
+            seed=block_seed + 10,
+            **common,
+        )
+        pd.DataFrame(versus_mdcev).to_csv(
+            output / f"paired_block_bootstrap_nb_vs_mdcev_{suffix}.csv", index=False
+        )
+
+    save_json(output / "seed_runs.json", training_records)
+    save_json(
+        output / "manifest.json",
+        {
+            "complete": True,
+            "group": "iid-nb",
+            "evaluation_status": "post_unblinding_exploratory",
+            "config_hash": config.get("_meta", {}).get("config_hash"),
+            "data_identity": data.identity,
+            "training_period": [str(config["data"]["train_start"]), str(config["data"]["train_end"])],
+            "validation_used": False,
+            "evaluation_period": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
+            "methods": ["NB", "MDCEV-PTO", "SAA"],
+            "nb_seeds": seeds,
+            "nb_config": str(_path(BASELINE_CONFIGS["NB"])),
+            "nb_config_sha256": sha256(_path(BASELINE_CONFIGS["NB"])),
+            "saa_training_quantile": saa_value,
+            "mdcev_draws": draws,
+            **reuse,
+            **provenance,
+            "artifacts": {
+                str(path.relative_to(output)): sha256(path)
+                for path in output.rglob("*")
+                if path.is_file() and path.name != "manifest.json"
+            },
+        },
+    )
+    return output
+
+
 def summarize_real_study(config, run):
     """Return a compact summary for one completed P1/P2/P3 directory."""
     requested = Path(run)
@@ -762,9 +1013,19 @@ def summarize_real_study(config, run):
         "methods": summary["method"].tolist(),
         "test_days": int(summary["test_days"].iloc[0]),
         "summary": str(directory / "summary.csv"),
-        "bootstrap_7d": str(directory / "paired_block_bootstrap_7d.csv"),
-        "bootstrap_14d": str(directory / "paired_block_bootstrap_14d.csv"),
     }
+    if manifest["group"] == "iid-nb":
+        result.update(
+            bootstrap_vs_saa_7d=str(directory / "paired_block_bootstrap_vs_saa_7d.csv"),
+            bootstrap_vs_saa_14d=str(directory / "paired_block_bootstrap_vs_saa_14d.csv"),
+            bootstrap_nb_vs_mdcev_7d=str(directory / "paired_block_bootstrap_nb_vs_mdcev_7d.csv"),
+            bootstrap_nb_vs_mdcev_14d=str(directory / "paired_block_bootstrap_nb_vs_mdcev_14d.csv"),
+        )
+    else:
+        result.update(
+            bootstrap_7d=str(directory / "paired_block_bootstrap_7d.csv"),
+            bootstrap_14d=str(directory / "paired_block_bootstrap_14d.csv"),
+        )
     if manifest["group"] == "information":
         result["information_increments_7d"] = str(directory / "information_increment_bootstrap_7d.csv")
         result["information_increments_14d"] = str(directory / "information_increment_bootstrap_14d.csv")
@@ -775,6 +1036,7 @@ __all__ = [
     "experiment_plan",
     "run_bridge_pretrain",
     "run_iid_baselines",
+    "run_iid_nb",
     "run_real_group",
     "summarize_real_study",
 ]

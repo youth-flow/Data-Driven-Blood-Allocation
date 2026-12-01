@@ -23,6 +23,7 @@ def test_frozen_p1_p2_p3_plans_are_executable():
     assert [cell["label"] for cell in p1] == config["groups"]["comparison"]
     assert next(cell for cell in p1 if cell["label"] == "DAT")["transfer_mode"] == "lora"
     assert next(cell for cell in p1 if cell["label"] == "MDCEV-PTO")["kind"] == "MDCEV-PTO"
+    assert next(cell for cell in p1 if cell["label"] == "NB")["backend"] == "NB"
     assert next(cell for cell in p1 if cell["label"] == "DeepSets-ETO")["backend"] == "Set-ETO"
     assert next(cell for cell in p2 if cell["label"] == "DAT")["transfer_mode"] == "lora"
     assert next(cell for cell in p2 if cell["label"] == "No-State-Patient")["ablation"] == "no_day_query"
@@ -231,3 +232,122 @@ def test_lightweight_iid_baselines_report_both_service_rates(monkeypatch, tmp_pa
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert "paired_block_bootstrap_7d.csv" in manifest["artifacts"]
     assert "paired_block_bootstrap_14d.csv" in manifest["artifacts"]
+
+
+def test_iid_nb_uses_multiple_seeds_and_reports_saa_and_mdcev_contrasts(monkeypatch, tmp_path):
+    dates = pd.date_range("2020-01-01", periods=4)
+    train = pd.DataFrame(
+        {
+            "decision_day": pd.date_range("2018-12-20", periods=5),
+            "D": [4.0, 6.0, 8.0, 10.0, 12.0],
+            "It": [300.0] * 5,
+        }
+    )
+    evaluation = pd.DataFrame({"decision_day": dates, "D": [5.0, 9.0, 13.0, 7.0], "It": [280.0] * 4})
+
+    class FakeFold:
+        identity = "fake-fold"
+
+        def daily_split(self, split):
+            return train.copy() if split == "train" else evaluation.copy()
+
+    monkeypatch.setattr(real_study, "FoldData", lambda _: FakeFold())
+    monkeypatch.setattr(real_study, "_validate_real_fold", lambda *_: None)
+    monkeypatch.setattr(
+        real_study,
+        "_fit_cell",
+        lambda _cell, _config, _data, seed, _smoke: (
+            np.array([6.0, 10.0, 12.0, 8.0]) + (seed - 1) * 0.25,
+            {"optimizer_steps": 800},
+            None,
+        ),
+    )
+    provenance = {
+        "mdcev_artifact_sha256": "frozen-model",
+        "mdcev_rank": 0,
+        "outside_good": "linear",
+        "gamma_intercept_anchor": 64.0,
+        "calibration_fingerprint": "frozen-calibration",
+    }
+    monkeypatch.setattr(real_study, "_mdcev_provenance", lambda _: provenance)
+    nb_config = tmp_path / "nb.yaml"
+    nb_config.write_text("method: NB\n", encoding="utf-8")
+    monkeypatch.setitem(real_study.BASELINE_CONFIGS, "NB", str(nb_config))
+    config = {
+        "seed": 1,
+        "_meta": {"config_hash": "iid-nb-test"},
+        "data": {
+            "processed_root": str(tmp_path / "processed"),
+            "fold": "study2019_2020",
+            "train_start": "2013-01-18",
+            "train_end": "2018-12-28",
+            "test_start": "2020-01-01",
+            "test_end": "2020-11-30",
+        },
+        "decision": {"tau": 0.9, "target_inventory": 280.0},
+        "mech": {
+            "calibration_artifact": str(tmp_path / "calibration.json"),
+            "mdcev_artifact": str(tmp_path / "fit.npz"),
+            "conditional_draws": 2048,
+            "conditional_chunk_paths": 256,
+            "seed": 3,
+        },
+        "dat": {"seeds": [1, 2]},
+        "evaluation": {
+            "bootstrap": {"replicates": 20, "block_days": 2, "robustness_block_days": 3},
+        },
+        "output": {"root": str(tmp_path / "output")},
+    }
+    source = tmp_path / "output" / "real" / "iid-mdcev-saa"
+    source.mkdir(parents=True)
+    source_quantiles = source / "daily_quantiles.csv"
+    pd.DataFrame(
+        {
+            "decision_day": dates,
+            "MDCEV-PTO": [6.5, 9.5, 12.5, 8.5],
+            "SAA": [10.0] * 4,
+        }
+    ).to_csv(source_quantiles, index=False)
+    (source / "manifest.json").write_text(
+        json.dumps(
+            {
+                "complete": True,
+                "group": "iid-mdcev-saa",
+                "data_identity": "fake-fold",
+                "evaluation_period": ["2020-01-01", "2020-11-30"],
+                "draws": 2048,
+                **provenance,
+                "artifacts": {"daily_quantiles.csv": real_study.sha256(source_quantiles)},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    output = real_study.run_iid_nb(config)
+    summary = pd.read_csv(output / "summary.csv")
+    assert summary["method"].tolist() == ["NB", "MDCEV-PTO", "SAA"]
+    assert summary.set_index("method").loc["NB", "seeds"] == 2
+    assert {"Coverage_0.9", "SL_280"} <= set(summary.columns)
+    for name in (
+        "paired_block_bootstrap_vs_saa_7d.csv",
+        "paired_block_bootstrap_vs_saa_14d.csv",
+        "paired_block_bootstrap_nb_vs_mdcev_7d.csv",
+        "paired_block_bootstrap_nb_vs_mdcev_14d.csv",
+    ):
+        assert (output / name).is_file()
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["evaluation_status"] == "post_unblinding_exploratory"
+    assert manifest["validation_used"] is False
+    assert manifest["nb_seeds"] == [1, 2]
+    assert manifest["reused_mdcev"] is True
+    assert manifest["source_iid_mdcev_daily_quantiles_sha256"] == real_study.sha256(source_quantiles)
+    compact = real_study.summarize_real_study(config, output)
+    assert compact["methods"] == ["NB", "MDCEV-PTO", "SAA"]
+    assert compact["bootstrap_vs_saa_7d"].endswith("paired_block_bootstrap_vs_saa_7d.csv")
+    assert compact["bootstrap_nb_vs_mdcev_14d"].endswith("paired_block_bootstrap_nb_vs_mdcev_14d.csv")
+    source_manifest = source / "manifest.json"
+    incompatible = json.loads(source_manifest.read_text(encoding="utf-8"))
+    incompatible["mdcev_rank"] = 1
+    source_manifest.write_text(json.dumps(incompatible), encoding="utf-8")
+    with pytest.raises(ValueError, match="mdcev_rank"):
+        real_study._reuse_frozen_iid_mdcev(config, FakeFold(), evaluation, provenance)
