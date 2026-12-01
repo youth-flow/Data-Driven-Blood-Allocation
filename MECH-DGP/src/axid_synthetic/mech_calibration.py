@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-import math
 from pathlib import Path
 from typing import Any
 
@@ -87,64 +86,6 @@ def _finite(frame: pd.DataFrame, columns: list[str]) -> np.ndarray:
 def _safe_std(values: np.ndarray) -> np.ndarray:
     result = np.asarray(values, float).std(axis=0, ddof=0)
     return np.where(np.isfinite(result) & (result > 1e-12), result, 1.0)
-
-
-def _small_correlated_standard_normals(
-    rng: np.random.Generator,
-    correlation: np.ndarray,
-    size: int,
-) -> np.ndarray:
-    """Draw a small correlated standard-normal sample without BLAS/LAPACK.
-
-    This inference helper deliberately uses scalar Cholesky recurrences and
-    column-wise elementwise additions.  In the Windows attention environment,
-    entering NumPy's BLAS-backed multivariate-normal path after PyTorch has
-    loaded a second OpenMP runtime can terminate the process.  The patient
-    generator only needs dimensions two and five, for which this direct
-    implementation is both inexpensive and distributionally exact.
-    """
-
-    matrix = np.asarray(correlation, dtype=float)
-    size = int(size)
-    if (
-        matrix.ndim != 2
-        or matrix.shape[0] != matrix.shape[1]
-        or not 1 <= matrix.shape[0] <= 8
-        or size < 0
-        or not np.isfinite(matrix).all()
-    ):
-        raise ValueError("Expected a finite small square correlation matrix and nonnegative size")
-    dimension = matrix.shape[0]
-    tolerance = 1e-10
-    for row in range(dimension):
-        if abs(float(matrix[row, row]) - 1.0) > tolerance:
-            raise ValueError("Correlation matrices must have unit diagonal")
-        for column in range(row):
-            if abs(float(matrix[row, column]) - float(matrix[column, row])) > tolerance:
-                raise ValueError("Correlation matrices must be symmetric")
-
-    factor = np.zeros((dimension, dimension), dtype=float)
-    for row in range(dimension):
-        for column in range(row + 1):
-            subtotal = 0.0
-            for previous in range(column):
-                subtotal += float(factor[row, previous]) * float(factor[column, previous])
-            if row == column:
-                diagonal = float(matrix[row, row]) - subtotal
-                if diagonal <= 0.0:
-                    raise ValueError("Correlation matrix must be positive definite")
-                factor[row, column] = math.sqrt(diagonal)
-            else:
-                factor[row, column] = (float(matrix[row, column]) - subtotal) / float(
-                    factor[column, column]
-                )
-
-    independent = rng.standard_normal((size, dimension))
-    correlated = np.zeros((size, dimension), dtype=float)
-    for column in range(dimension):
-        for source in range(column + 1):
-            correlated[:, column] += factor[column, source] * independent[:, source]
-    return correlated
 
 
 def _nearest_correlation(matrix: np.ndarray, floor: float = 1e-6) -> np.ndarray:
@@ -286,13 +227,7 @@ class NegativeBinomialRegression:
         return cls(fitted.x[:-1], float(np.exp(fitted.x[-1])))
 
     def mean(self, design: np.ndarray) -> np.ndarray:
-        design = np.asarray(design, float)
-        if design.ndim != 2 or design.shape[1] != len(self.coefficient):
-            raise ValueError("Negative-binomial design matrix does not match its coefficients")
-        # Avoid the BLAS-backed matrix-product path during inference; see the
-        # small correlated-normal helper above for the Windows runtime issue.
-        linear_predictor = (design * self.coefficient[None, :]).sum(axis=1)
-        return np.exp(np.clip(linear_predictor, -20, 20))
+        return np.exp(np.clip(np.asarray(design, float) @ self.coefficient, -20, 20))
 
     def sample(self, rng: np.random.Generator, design: np.ndarray) -> np.ndarray:
         mean = self.mean(design)
@@ -431,7 +366,7 @@ class CategoricalProfileModel:
     def sample(self, rng: np.random.Generator, count: int) -> np.ndarray:
         if count == 0:
             return np.empty((0, 10), dtype=float)
-        latent = _small_correlated_standard_normals(rng, self.correlation, count)
+        latent = rng.multivariate_normal(np.zeros(5), self.correlation, size=count)
         uniforms = norm.cdf(latent)
         codes = np.column_stack(
             [np.searchsorted(np.cumsum(p), uniforms[:, j], side="right") for j, p in enumerate(self.probabilities)]
@@ -644,11 +579,7 @@ class PatientFeatureModel:
                     pairs = self.joint_values[group]
                     chosen = rng.choice(len(pairs), size=len(selected), p=self.joint_probability[group])
                     request_use[selected], request_reserve[selected] = pairs[chosen].T
-        latent = _small_correlated_standard_normals(
-            rng,
-            np.array([[1.0, self.hb_hct_rho], [self.hb_hct_rho, 1.0]], dtype=float),
-            count,
-        )
+        latent = rng.multivariate_normal(np.zeros(2), [[1.0, self.hb_hct_rho], [self.hb_hct_rho, 1.0]], size=count)
         hb, hct = self.hb.ppf(norm.cdf(latent[:, 0])), self.hct.ppf(norm.cdf(latent[:, 1]))
         age = rng.choice(self.age_values, size=count, p=self.age_probability)
         lower = (np.log(self.alt_lower) - self.alt_log_mean) / self.alt_log_sd

@@ -15,7 +15,7 @@ dev = ["pytest>=8,<10", "ruff>=0.8,<1", "build>=1,<2"]
 plots = ["matplotlib>=3.7,<4"]
 
 [tool.setuptools]
-packages = ["dat_study", "datransformer", "saa_experiment", "wsaa_experiment", "set_eto", "lqr_experiment", "gbqr_experiment", "deep_qr", "axid_synthetic", "hpto"]
+packages = ["dat_study", "datransformer", "saa_experiment", "wsaa_experiment", "set_eto", "lqr_experiment", "gbqr_experiment", "deep_qr", "axid_synthetic"]
 
 [tool.setuptools.package-dir]
 dat_study = "src/dat_study"
@@ -27,11 +27,10 @@ lqr_experiment = "QR/LQR/src/lqr_experiment"
 gbqr_experiment = "QR/GBQR/src/gbqr_experiment"
 deep_qr = "QR/DeepQR/src/deep_qr"
 axid_synthetic = "MECH-DGP/src/axid_synthetic"
-hpto = "H-PTO/src/hpto"
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "H-PTO/tests"]
-pythonpath = ["src", "Data", "DAT/src", "SAA/SAA/src", "SAA/wSAA/src", "ETO/Set-ETO/src", "QR/LQR/src", "QR/GBQR/src", "QR/DeepQR/src", "MECH-DGP/src", "H-PTO/src"]
+testpaths = ["tests"]
+pythonpath = ["src", "Data", "DAT/src", "SAA/SAA/src", "SAA/wSAA/src", "ETO/Set-ETO/src", "QR/LQR/src", "QR/GBQR/src", "QR/DeepQR/src", "MECH-DGP/src"]
 addopts = "-ra"
 
 [tool.ruff]

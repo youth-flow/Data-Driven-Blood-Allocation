@@ -12,13 +12,11 @@ def ordered_quantiles(values):
 
 
 class PsiFeatures:
-    """Use only the 22 standardized operational-day features.
+    """Use the 22 day features and inventory already fixed by preprocessing.
 
     The nine visible-patient summaries are part of the day state, so tabular
     baselines need no second hand-crafted summary layer.  Patient-level neural
     baselines receive the standardized 17-dimensional token plus that state.
-    Opening inventory is deliberately excluded from prediction and remains a
-    separate input to the downstream replenishment decision.
     """
 
     def fit(self, data):
@@ -29,11 +27,11 @@ class PsiFeatures:
         return self
 
     def transform(self, data, daily):
-        return data.day_scaler.transform(daily)
+        return data.context(daily)
 
     def patient_input(self, data, orders):
         unique_days = (
-            data.daily.loc[data.daily.decision_day.isin(orders.decision_day), ["decision_day", *data.day_cols]]
+            data.daily.loc[data.daily.decision_day.isin(orders.decision_day), ["decision_day", *data.day_cols, "It"]]
             .drop_duplicates("decision_day")
             .reset_index(drop=True)
         )

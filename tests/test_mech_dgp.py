@@ -756,13 +756,7 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
     assert data.metadata()["order_num_dim"] == 17
     assert data.metadata()["day_feature_dim"] == 23
     assert len(DailySets(data, "train")) == 4 and len(DailySets(data, "eval")) == 2
-    tabular = PsiFeatures().fit(data)
-    train_daily = data.daily_split("train")
-    transformed = tabular.transform(data, train_daily)
-    assert transformed.shape == (4, 22)
-    changed_inventory = train_daily.copy()
-    changed_inventory["It"] = changed_inventory["It"] + 1000.0
-    np.testing.assert_array_equal(transformed, tabular.transform(data, changed_inventory))
+    assert PsiFeatures().fit(data).transform(data, data.daily_split("train")).shape == (4, 23)
     assert not list(output.glob("*.raw"))
     manifest = json.loads((output / "generation.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "MDCEV-Based Empirically Calibrated Hierarchical DGP"

@@ -22,9 +22,7 @@ def _new_model(data, config):
     unit = float(config["nb"]["demand_unit"])
     counts = demand_counts(data.daily_split("train").D.to_numpy(float), unit)
     initial_mean, initial_dispersion = moment_initialization(counts)
-    return NegativeBinomialMLP(
-        int(config["nb"]["input_dimension"]), config, initial_mean, initial_dispersion
-    ).to(device_for(config))
+    return NegativeBinomialMLP(23, config, initial_mean, initial_dispersion).to(device_for(config))
 
 
 @torch.no_grad()
@@ -130,8 +128,7 @@ def fit_predict(data, config, recipe=None):
         "model_state": cpu_state(model),
         "distribution": "negative_binomial_nb2",
         "demand_unit": unit,
-        "input_dimension": int(config["nb"]["input_dimension"]),
-        "inventory_enters_model": False,
+        "input_dimension": 23,
         "dispersion": float(fitted_dispersion.detach().cpu()),
     }
     return prediction, result, artifact

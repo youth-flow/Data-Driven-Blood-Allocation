@@ -21,8 +21,7 @@ MODEL_DIRS = (
     "Set-ETO",
     "synthetic",
     "MECH-DGP",
-    "H-PTO",
-    "H-PTO",
+    "H-PTO",  # Reverted source prefix retained only for full-history auditing.
     "Historical-Receipt",
     "SAA/SAA",
     "SAA/wSAA",

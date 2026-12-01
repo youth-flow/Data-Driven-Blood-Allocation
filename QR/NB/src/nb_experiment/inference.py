@@ -7,14 +7,10 @@ from .training import _new_model, predict
 
 
 def predict_artifact(state, data, config):
-    expected_dimension = int(config["nb"]["input_dimension"])
     if (
         state.get("distribution") != "negative_binomial_nb2"
         or float(state.get("demand_unit", 0)) != float(config["nb"]["demand_unit"])
-        or expected_dimension != 22
-        or config["nb"].get("inventory_enters_model") is not False
-        or int(state.get("input_dimension", -1)) != expected_dimension
-        or state.get("inventory_enters_model") is not False
+        or int(state.get("input_dimension", -1)) != 23
     ):
         raise ValueError("Incompatible NB artifact")
     seed_everything(config["seed"])
