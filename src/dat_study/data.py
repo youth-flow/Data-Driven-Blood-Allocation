@@ -44,7 +44,48 @@ class FoldData:
             and self.state["feature_fit_end"] != self.split["train_end"]
         ):
             raise ValueError("Feature fitting and training boundary mismatch")
-        self.eval_role = self.split["evaluation_role"]
+        declared_roles = self.split.get("evaluation_roles")
+        if declared_roles is None:
+            role = self.split.get("evaluation_role")
+            if role not in {"validation", "test"}:
+                raise ValueError("Legacy fold must declare one validation or test evaluation role")
+            self.evaluation_roles = (str(role),)
+            self.eval_role = str(role)
+        else:
+            if (
+                not isinstance(declared_roles, list)
+                or len(declared_roles) != len(set(declared_roles))
+                or set(declared_roles) != {"validation", "test"}
+            ):
+                raise ValueError("Three-way fold must declare validation and test evaluation roles")
+            required_boundaries = {
+                "train_start",
+                "train_end",
+                "validation_start",
+                "validation_end",
+                "test_start",
+                "test_end",
+            }
+            if not required_boundaries <= set(self.split):
+                raise ValueError("Three-way fold is missing a temporal boundary")
+            train_start, train_end, validation_start, validation_end, test_start, test_end = (
+                pd.Timestamp(self.split[name])
+                for name in (
+                    "train_start",
+                    "train_end",
+                    "validation_start",
+                    "validation_end",
+                    "test_start",
+                    "test_end",
+                )
+            )
+            if not train_start <= train_end < validation_start <= validation_end < test_start <= test_end:
+                raise ValueError("Three-way fold boundaries are not strictly time ordered")
+            self.evaluation_roles = tuple(str(role) for role in declared_roles)
+            # ``eval`` remains the final-test alias for existing training and
+            # evaluation code.  Validation is always requested explicitly.
+            self.eval_role = "test"
+        self.available_roles = ("train", *self.evaluation_roles)
         self.order_num_cols = self.schema["order_num_cols"]
         self.order_cat_cols = self.schema["order_cat_cols"]
         self.day_cols = self.schema["day_feature_cols"]
@@ -185,9 +226,11 @@ class FoldData:
         self.cardinalities = [len(self.category_maps[c]) + 1 for c in self.order_cat_cols]
 
     def daily_split(self, split):
-        role = "train" if split == "train" else self.eval_role
-        if split not in ("train", "eval"):
-            raise ValueError("Split must be train or eval")
+        aliases = {"train": "train", "eval": self.eval_role, "val": "validation"}
+        role = aliases.get(str(split), str(split))
+        if role not in self.available_roles:
+            choices = ", ".join(["train", "eval", *self.evaluation_roles])
+            raise ValueError(f"Split must be one of: {choices}")
         return self.daily.loc[self.daily["split"].eq(role) & self.daily.supervised_eligible].copy()
 
     def order_split(self, split):
@@ -273,18 +316,24 @@ class FoldData:
         }
 
     def audit_summary(self):
-        return {
+        result = {
             "schema": self.schema["schema_version"],
             "data_identity": self.identity,
             "evaluation_role": self.eval_role,
+            "evaluation_roles": list(self.evaluation_roles),
             "train_days": len(self.daily_split("train")),
             "evaluation_days": len(self.daily_split("eval")),
             "order_numeric_dim": len(self.order_num_cols),
             "order_categorical_dim": len(self.order_cat_cols),
             "day_feature_dim": len(self.day_cols) + 1,
             "empty_set_days": int(self.daily.n_orders.eq(0).sum()),
-            "retrospective": bool(self.split["evaluation_is_retrospective"]),
+            "retrospective": bool(
+                self.split.get("evaluation_is_retrospective", "test" in self.evaluation_roles)
+            ),
         }
+        for role in self.evaluation_roles:
+            result[f"{role}_days"] = len(self.daily_split(role))
+        return result
 
     def close(self):
         """Release compact memory maps so Windows can move or delete a fold."""
@@ -303,7 +352,9 @@ class FoldData:
             pass
 
     def limit_for_smoke(self, train_days=32, eval_days=8):
-        selected = pd.concat([self.daily_split("train").head(train_days), self.daily_split("eval").head(eval_days)])
+        pieces = [self.daily_split("train").head(train_days)]
+        pieces.extend(self.daily_split(role).head(eval_days) for role in self.evaluation_roles)
+        selected = pd.concat(pieces)
         self.daily = selected.copy().reset_index(drop=True)
         if self.orders is not None:
             self.orders = self.orders[self.orders.decision_day.isin(selected.decision_day)].copy()

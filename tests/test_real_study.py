@@ -32,12 +32,18 @@ def test_real_study_provenance_requires_linear_outside_and_inventory_free_phi(mo
     artifact = tmp_path / "mdcev.npz"
     artifact.write_bytes(b"test artifact")
     config = {
+        "data": {"validation_start": "2019-01-01", "validation_end": "2019-12-28"},
         "mech": {
             "mdcev_artifact": str(artifact),
-            "gamma_intercept_mode": "fixed_empirical_anchor",
-            "gamma_intercept_source": "train_positive_allocation_quantile",
-            "gamma_intercept_anchor": 4.0,
-            "gamma_anchor_quantile": 0.9,
+            "rank": 4,
+            "gamma_intercept_mode": "fixed_validation_selected_anchor",
+            "gamma_intercept_source": "validation_decision_cost_selection",
+            "gamma_intercept_anchor": 6.0,
+            "selection": {
+                "metric": "MeanCost",
+                "rank_candidates": [0, 1, 2, 4, 8],
+                "gamma_anchor_candidates": [2.0, 3.0, 4.0, 4.5, 6.0, 8.0],
+            },
             "error_scale": "estimated_mle",
             "day_shock": "normal_estimated_mle",
             "outside_good": "linear",
@@ -47,15 +53,15 @@ def test_real_study_provenance_requires_linear_outside_and_inventory_free_phi(mo
             "patient_allocation_cap": None,
             "gauss_hermite_nodes": 61,
             "quadrature_check_nodes": 101,
-        }
+        },
     }
     fitted = SimpleNamespace(
-        selected_rank=2,
+        selected_rank=4,
         phi_day_dimension=22,
         inventory_enters_phi=False,
         outside_good="linear",
-        gamma_intercept_mode="fixed_empirical_anchor",
-        gamma_intercept_anchor=4.0,
+        gamma_intercept_mode="fixed_validation_selected_anchor",
+        gamma_intercept_anchor=6.0,
         gumbel_scale_mode="estimated_mle",
         gumbel_scale=0.31,
         day_shock_scale_mode="normal_estimated_mle",
@@ -68,22 +74,78 @@ def test_real_study_provenance_requires_linear_outside_and_inventory_free_phi(mo
     assert provenance["phi_day_dimension"] == 22
     assert provenance["inventory_enters_phi"] is False
     assert provenance["outside_good"] == "linear"
-    assert provenance["gamma_intercept_anchor"] == 4.0
-    assert provenance["gamma_anchor_quantile"] == 0.9
+    assert provenance["gamma_intercept_anchor"] == 6.0
+    assert provenance["mdcev_rank"] == 4
+    assert provenance["selection_metric"] == "MeanCost"
+    assert provenance["selection_period"] == ["2019-01-01", "2019-12-28"]
     assert provenance["gumbel_scale_mode"] == "estimated_mle"
 
     fitted.phi_day_dimension = 23
-    with pytest.raises(ValueError, match="empirical gamma anchor"):
+    with pytest.raises(ValueError, match="validation-selected gamma anchor"):
         real_study._mdcev_provenance(config)
     fitted.phi_day_dimension = 22
     fitted.gamma_intercept_anchor = 5.0
-    with pytest.raises(ValueError, match="empirical gamma anchor"):
+    with pytest.raises(ValueError, match="validation-selected gamma anchor"):
         real_study._mdcev_provenance(config)
-    fitted.gamma_intercept_anchor = 4.0
+    fitted.gamma_intercept_anchor = 6.0
     fitted.gumbel_scale_mode = "fixed_identification_normalization"
     fitted.gumbel_scale = 1.0
-    with pytest.raises(ValueError, match="empirical gamma anchor"):
+    with pytest.raises(ValueError, match="validation-selected gamma anchor"):
         real_study._mdcev_provenance(config)
+
+
+def test_real_fold_requires_independent_validation_and_test_periods():
+    config = {
+        "data": {
+            "train_start": "2013-01-18",
+            "train_end": "2018-12-28",
+            "validation_start": "2019-01-01",
+            "validation_end": "2019-12-28",
+            "test_start": "2020-01-01",
+            "test_end": "2020-11-30",
+            "training_protocol": "train_2013_2018_validate_2019_test_2020",
+            "patient_dim": 17,
+            "operational_day_dim": 22,
+            "inventory_dim": 1,
+        },
+        "groups": {
+            "information_columns": {
+                "calendar": ["calendar"],
+                "history": ["history"],
+                "volume_pressure": ["volume"],
+                "all_patient_summaries": ["volume", "clinical"],
+            }
+        },
+    }
+    data = SimpleNamespace(
+        split={
+            "train_start": "2013-01-18",
+            "train_end": "2018-12-28",
+            "validation_start": "2019-01-01",
+            "validation_end": "2019-12-28",
+            "test_start": "2020-01-01",
+            "test_end": "2020-11-30",
+            "evaluation_roles": ["validation", "test"],
+            "boundary_separation_days": 3,
+        },
+        order_num_cols=[f"a{i}" for i in range(17)],
+        day_cols=["calendar", "history", "volume", "clinical", *[f"x{i}" for i in range(18)]],
+        schema={
+            "information_groups": {
+                "day_context": ["calendar", "history"],
+                "day_basic": ["volume"],
+                "day_clinical": ["clinical", *[f"x{i}" for i in range(18)]],
+                "order_basic_num": [],
+                "order_basic_cat": [],
+            }
+        },
+    )
+    config["groups"]["information_columns"]["all_patient_summaries"].extend([f"x{i}" for i in range(18)])
+
+    real_study._validate_real_fold(config, data)
+    data.split["evaluation_roles"] = ["test"]
+    with pytest.raises(ValueError, match="independent 2019 validation"):
+        real_study._validate_real_fold(config, data)
 
 
 def test_paired_moving_block_bootstrap_preserves_day_pairing():
@@ -122,9 +184,7 @@ def test_lightweight_iid_baselines_report_both_service_rates(monkeypatch, tmp_pa
             "It": [300.0] * 5,
         }
     )
-    evaluation = pd.DataFrame(
-        {"decision_day": dates, "D": [5.0, 9.0, 13.0, 7.0], "It": [280.0] * 4}
-    )
+    evaluation = pd.DataFrame({"decision_day": dates, "D": [5.0, 9.0, 13.0, 7.0], "It": [280.0] * 4})
 
     class FakeFold:
         identity = "fake-fold"

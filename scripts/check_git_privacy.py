@@ -45,6 +45,7 @@ SCRIPTS = {
     "scripts/benchmark_v10_runtime.py",
     "scripts/calibrate_v10_intercept.py",
     "scripts/check_git_privacy.py",
+    "scripts/explore_mdcev_decision_cost.py",
     "scripts/run_experiments.py",
     "scripts/run_mech_dgp.py",
     "scripts/run_new_study.py",

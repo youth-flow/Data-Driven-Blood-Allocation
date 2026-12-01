@@ -1,4 +1,4 @@
-"""Predict-then-optimize baseline from the fitted rank-two MECH model."""
+"""Predict-then-optimize baseline from the validation-selected MECH model."""
 
 from __future__ import annotations
 
@@ -9,6 +9,16 @@ import numpy as np
 from axid_synthetic.generator_mech import MECHDGP
 from axid_synthetic.linear_mdcev import LinearMDCEVFit
 from axid_synthetic.mech_calibration import DAY_OPERATIONAL_FEATURES, PATIENT_FEATURES, MECHCalibration
+
+
+EXPECTED_SPLIT = {
+    "train_start": "2013-01-18",
+    "train_end": "2018-12-28",
+    "validation_start": "2019-01-01",
+    "validation_end": "2019-12-28",
+    "test_start": "2020-01-01",
+    "test_end": "2020-11-30",
+}
 
 
 def predict_mdcev_pto(
@@ -31,11 +41,14 @@ def predict_mdcev_pto(
     draws, chunk_paths, seed = int(draws), int(chunk_paths), int(seed)
     if not 0 < tau < 1 or min(draws, chunk_paths) <= 0:
         raise ValueError("MDCEV-PTO requires a valid quantile and positive Monte Carlo sizes")
-    if getattr(data, "eval_role", None) != "test":
-        raise ValueError("MDCEV-PTO is evaluated only on the frozen real test fold")
+    if getattr(data, "eval_role", None) != "test" or set(getattr(data, "evaluation_roles", ())) != {
+        "validation",
+        "test",
+    }:
+        raise ValueError("MDCEV-PTO requires the strict train/validation/test fold")
     split = getattr(data, "split", {})
-    if split.get("evaluation_start") != "2020-01-01" or split.get("evaluation_end") != "2020-11-30":
-        raise ValueError("MDCEV-PTO requires the frozen 2020 evaluation window")
+    if any(split.get(name) != expected for name, expected in EXPECTED_SPLIT.items()):
+        raise ValueError("MDCEV-PTO requires frozen 2013--2018 train, 2019 validation, and 2020 test windows")
     if list(data.order_num_cols) != list(PATIENT_FEATURES):
         raise ValueError("MDCEV-PTO patient feature contract must be the fixed 17-dimensional profile")
     if list(data.day_cols) != list(DAY_OPERATIONAL_FEATURES):
@@ -43,9 +56,13 @@ def predict_mdcev_pto(
 
     calibration_path, mdcev_path = Path(calibration_path), Path(mdcev_path)
     calibration = MECHCalibration.load(calibration_path)
+    if calibration.metadata.get("train_start") != EXPECTED_SPLIT["train_start"] or calibration.metadata.get(
+        "train_end"
+    ) != EXPECTED_SPLIT["train_end"]:
+        raise ValueError("MDCEV-PTO calibration must be frozen at the end of 2018")
     fitted = LinearMDCEVFit.load(mdcev_path)
-    if fitted.selected_rank != 2:
-        raise ValueError("The current MECH-DGP protocol fixes the interaction rank at two")
+    if not 0 <= int(fitted.selected_rank) <= min(len(PATIENT_FEATURES), len(DAY_OPERATIONAL_FEATURES)):
+        raise ValueError("The validation-selected MDCEV interaction rank is invalid")
     if fitted.phi_day_dimension != len(DAY_OPERATIONAL_FEATURES):
         raise ValueError("MDCEV-PTO requires the 22-dimensional operational phi state with inventory excluded")
     if getattr(fitted, "inventory_enters_phi", False):
@@ -54,8 +71,8 @@ def predict_mdcev_pto(
         raise ValueError("MDCEV-PTO requires the linear outside-good hospital model")
     mechanism = MECHDGP(calibration, fitted)
 
-    daily = data.daily_split("eval").sort_values("decision_day", kind="stable").reset_index(drop=True)
-    orders = data.order_split("eval").reset_index(drop=True)
+    daily = data.daily_split("test").sort_values("decision_day", kind="stable").reset_index(drop=True)
+    orders = data.order_split("test").reset_index(drop=True)
     grouped = orders.groupby("decision_day", sort=False).indices
     quantiles = np.empty(len(daily), dtype=float)
     for position, row in enumerate(daily.itertuples(index=False)):

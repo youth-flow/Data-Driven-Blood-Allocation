@@ -62,6 +62,11 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
         "command": args.command,
         "config_hash": config["_meta"]["config_hash"],
         "processed_fold": str(_processed_fold(config)),
+        "train_window": [str(config["data"]["train_start"]), str(config["data"]["train_end"])],
+        "validation_window": [
+            str(config["data"]["validation_start"]),
+            str(config["data"]["validation_end"]),
+        ],
         "test_window": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
         "tau": float(config["decision"]["tau"]),
         "target_inventory": float(config["decision"]["target_inventory"]),
@@ -87,7 +92,7 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
             gamma_intercept_mode=config["mech"]["gamma_intercept_mode"],
             gamma_intercept_source=config["mech"]["gamma_intercept_source"],
             gamma_intercept_anchor=float(config["mech"]["gamma_intercept_anchor"]),
-            gamma_anchor_quantile=float(config["mech"]["gamma_anchor_quantile"]),
+            mdcev_selection=dict(config["mech"]["selection"]),
             mdcev_error_scale=config["mech"]["error_scale"],
             mdcev_day_shock=config["mech"]["day_shock"],
             mdcev_outside_good=config["mech"]["outside_good"],
@@ -181,7 +186,7 @@ def _bridge_calibrate(config: Mapping[str, Any]) -> Any:
     if output.exists():
         raise FileExistsError(f"Calibration artifact already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    fitted = MECHCalibration.fit(_processed_fold(config))
+    fitted = MECHCalibration.fit(_processed_fold(config), train_end=config["data"]["train_end"])
     fitted.save(output)
     return {"stage": "calibrate", "output": str(output), "metadata": fitted.metadata}
 
@@ -200,23 +205,17 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
         raise FileExistsError(f"MDCEV artifact already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     calibration = MECHCalibration.load(source)
-    data = packed_linear_mdcev_training_data(_processed_fold(config), calibration)
+    data = packed_linear_mdcev_training_data(
+        _processed_fold(config),
+        calibration,
+        train_end=config["data"]["train_end"],
+    )
     fit = config["mech"]["fit"]
-    anchor_quantile = float(config["mech"]["gamma_anchor_quantile"])
+    selected_rank = int(config["mech"]["rank"])
     configured_anchor = float(config["mech"]["gamma_intercept_anchor"])
-    positive_allocations = data.y.detach().cpu().numpy()
-    positive_allocations = positive_allocations[positive_allocations > 0]
-    if not len(positive_allocations):
-        raise RuntimeError("The training panel has no positive allocations for the gamma anchor")
-    empirical_anchor = float(np.quantile(positive_allocations, anchor_quantile, method="higher"))
-    if not np.isclose(empirical_anchor, configured_anchor, rtol=0.0, atol=1e-12):
-        raise RuntimeError(
-            f"Training positive-allocation Q{anchor_quantile:g}={empirical_anchor:g} "
-            f"does not match the frozen gamma anchor {configured_anchor:g}"
-        )
     rank_fit = fit_linear_mdcev_rank(
         data,
-        rank=2,
+        rank=selected_rank,
         starts=1 if smoke else int(fit["starts"]),
         adam_steps=2 if smoke else int(fit["adam_steps"]),
         adam_learning_rate=float(fit["learning_rate"]),
@@ -232,7 +231,7 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
     if not smoke:
         rank_fit = fit_linear_mdcev_rank(
             data,
-            rank=2,
+            rank=selected_rank,
             warm_start=rank_fit,
             starts=1,
             adam_steps=0,
@@ -247,15 +246,15 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
             device="cpu",
         )
     fitted = LinearMDCEVFit.from_rank_fit(rank_fit, calibration.fingerprint())
-    if int(fitted.selected_rank) != 2:
-        raise RuntimeError("The MDCEV fit did not preserve frozen rank=2")
+    if int(fitted.selected_rank) != selected_rank:
+        raise RuntimeError("The MDCEV fit did not preserve the 2019-selected rank")
     if fitted.phi_day_dimension != 22 or bool(fitted.inventory_enters_phi):
         raise RuntimeError("The MDCEV fit must exclude inventory from the 22-dimensional phi state")
     if (
         fitted.outside_good != "linear"
-        or config["mech"]["gamma_intercept_mode"] != "fixed_empirical_anchor"
-        or config["mech"]["gamma_intercept_source"] != "train_positive_allocation_quantile"
-        or fitted.gamma_intercept_mode != "fixed_empirical_anchor"
+        or config["mech"]["gamma_intercept_mode"] != "fixed_validation_selected_anchor"
+        or config["mech"]["gamma_intercept_source"] != "validation_decision_cost_selection"
+        or fitted.gamma_intercept_mode != "fixed_validation_selected_anchor"
         or not np.isclose(float(fitted.gamma_intercept_anchor), configured_anchor, rtol=0.0, atol=1e-12)
         or config["mech"]["error_scale"] != "estimated_mle"
         or fitted.gumbel_scale_mode != "estimated_mle"
@@ -264,7 +263,9 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
         or fitted.day_shock_scale_mode != "normal_estimated_mle"
         or not float(fitted.day_shock_scale) > 0
     ):
-        raise RuntimeError("The MDCEV fit did not preserve the empirical gamma anchor and estimated disturbance scales")
+        raise RuntimeError(
+            "The MDCEV fit did not preserve the validation-selected gamma anchor and estimated disturbance scales"
+        )
     if not smoke and not bool(rank_fit.converged):
         raise RuntimeError(f"Linear MDCEV MLE did not converge; gradient_inf={rank_fit.gradient_inf:g}")
     fitted.save(output)
@@ -272,7 +273,7 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
         "stage": "fit-mdcev",
         "output": str(output),
         "artifact_sha256": sha256(output),
-        "selected_rank": 2,
+        "selected_rank": selected_rank,
         "phi_day_dimension": fitted.phi_day_dimension,
         "inventory_enters_phi": False,
         "outside_good": "linear",
@@ -281,9 +282,9 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
         "gamma_intercept_mode": config["mech"]["gamma_intercept_mode"],
         "gamma_intercept_source": config["mech"]["gamma_intercept_source"],
         "gamma_intercept_anchor": configured_anchor,
-        "gamma_anchor_quantile": anchor_quantile,
         "gamma_anchor_source": config["mech"]["gamma_intercept_source"],
-        "gamma_anchor_recomputed": empirical_anchor,
+        "selection_metric": config["mech"]["selection"]["metric"],
+        "selection_period": [config["data"]["validation_start"], config["data"]["validation_end"]],
         "error_scale": "estimated_mle",
         "gumbel_scale_mode": fitted.gumbel_scale_mode,
         "gumbel_scale": float(fitted.gumbel_scale),

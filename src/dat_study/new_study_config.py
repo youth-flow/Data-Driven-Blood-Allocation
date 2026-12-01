@@ -58,6 +58,11 @@ EXPECTED_ABLATION = (
     "Synthetic-Only",
     "PT-Full-FT",
 )
+EXPECTED_MDCEV_RANKS = (0, 1, 2, 4, 8)
+EXPECTED_GAMMA_ANCHORS = (2.0, 3.0, 4.0, 4.5, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0)
+EXPECTED_SELECTED_MDCEV_RANK = 0
+EXPECTED_SELECTED_GAMMA_ANCHOR = 64.0
+EXPECTED_MDCEV_ARTIFACT_NAME = "mech_mdcev_train2013_2018_rank0_gamma64_sigma_mle_gh61.npz"
 
 EXPECTED_LORA_TARGETS = (
     "patient_encoder.mlp.net.*",
@@ -146,8 +151,12 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
             "fold",
             "train_start",
             "train_end",
-            "gap_start",
-            "gap_end",
+            "train_validation_gap_start",
+            "train_validation_gap_end",
+            "validation_start",
+            "validation_end",
+            "validation_test_gap_start",
+            "validation_test_gap_end",
             "test_start",
             "test_end",
             "training_protocol",
@@ -157,25 +166,57 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         },
         "data",
     )
-    if data["fold"] != "final2020":
-        raise NewStudyConfigError("The new study uses final2020 only")
+    if data["fold"] != "study2019_2020":
+        raise NewStudyConfigError("The new study uses the strict study2019_2020 fold only")
     dates = {
         name: _as_date(data[name], f"data.{name}")
-        for name in ("train_start", "train_end", "gap_start", "gap_end", "test_start", "test_end")
+        for name in (
+            "train_start",
+            "train_end",
+            "train_validation_gap_start",
+            "train_validation_gap_end",
+            "validation_start",
+            "validation_end",
+            "validation_test_gap_start",
+            "validation_test_gap_end",
+            "test_start",
+            "test_end",
+        )
     }
+    expected_dates = {
+        "train_start": date(2013, 1, 18),
+        "train_end": date(2018, 12, 28),
+        "train_validation_gap_start": date(2018, 12, 29),
+        "train_validation_gap_end": date(2018, 12, 31),
+        "validation_start": date(2019, 1, 1),
+        "validation_end": date(2019, 12, 28),
+        "validation_test_gap_start": date(2019, 12, 29),
+        "validation_test_gap_end": date(2019, 12, 31),
+        "test_start": date(2020, 1, 1),
+        "test_end": date(2020, 11, 30),
+    }
+    if dates != expected_dates:
+        raise NewStudyConfigError(
+            "The frozen protocol is train=2013-01-18..2018-12-28, "
+            "validation=2019-01-01..2019-12-28, and test=2020-01-01..2020-11-30"
+        )
     if dates["test_start"] != date(2020, 1, 1) or dates["test_end"] != date(2020, 11, 30):
         raise NewStudyConfigError("The untouched test window must be 2020-01-01 through 2020-11-30")
     if not (
         dates["train_start"]
         <= dates["train_end"]
-        < dates["gap_start"]
-        <= dates["gap_end"]
+        < dates["train_validation_gap_start"]
+        <= dates["train_validation_gap_end"]
+        < dates["validation_start"]
+        <= dates["validation_end"]
+        < dates["validation_test_gap_start"]
+        <= dates["validation_test_gap_end"]
         < dates["test_start"]
         <= dates["test_end"]
     ):
-        raise NewStudyConfigError("Training, gap, and test dates are not chronological")
-    if data["training_protocol"] != "fixed_steps_no_validation":
-        raise NewStudyConfigError("Real-data training must use fixed steps without validation selection")
+        raise NewStudyConfigError("Training, validation, gaps, and test dates are not chronological")
+    if data["training_protocol"] != "train_2013_2018_validate_2019_test_2020":
+        raise NewStudyConfigError("2019 and 2020 must remain independent validation and test periods")
     if (data["patient_dim"], data["operational_day_dim"], data["inventory_dim"]) != (17, 22, 1):
         raise NewStudyConfigError("The real-data contract is patient=17, operational day=22, inventory=1")
 
@@ -223,7 +264,7 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
             "gamma_intercept_mode",
             "gamma_intercept_source",
             "gamma_intercept_anchor",
-            "gamma_anchor_quantile",
+            "selection",
             "error_scale",
             "day_shock",
             "quadrature",
@@ -249,17 +290,59 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         raise NewStudyConfigError("MECH-DGP may only be used as the synthetic-pretraining bridge")
     if mech["outside_good"] != "linear":
         raise NewStudyConfigError("The hospital MECH model requires a linear outside good")
-    if mech["rank"] != 2:
-        raise NewStudyConfigError("MDCEV rank is frozen at 2")
+    selection = _mapping(mech["selection"], "mech.selection")
+    _require(
+        selection,
+        {
+            "metric",
+            "eligibility",
+            "rank_candidates",
+            "gamma_anchor_candidates",
+            "screen_draws",
+            "final_draws",
+            "common_random_numbers",
+        },
+        "mech.selection",
+    )
+    ranks = tuple(
+        int(value) for value in _unique_sequence(selection["rank_candidates"], "mech.selection.rank_candidates")
+    )
+    anchors = tuple(
+        float(value)
+        for value in _unique_sequence(selection["gamma_anchor_candidates"], "mech.selection.gamma_anchor_candidates")
+    )
     if (
-        mech["gamma_intercept_mode"] != "fixed_empirical_anchor"
-        or mech["gamma_intercept_source"] != "train_positive_allocation_quantile"
-        or not math.isclose(float(mech["gamma_intercept_anchor"]), 4.0, rel_tol=0.0, abs_tol=1e-12)
-        or not math.isclose(float(mech["gamma_anchor_quantile"]), 0.9, rel_tol=0.0, abs_tol=1e-12)
+        ranks != EXPECTED_MDCEV_RANKS
+        or anchors != EXPECTED_GAMMA_ANCHORS
+        or selection["metric"] != "MeanCost"
+        or selection["eligibility"] != "formal_MLE_converged"
+        or int(selection["screen_draws"]) != 512
+        or int(selection["final_draws"]) != 2048
+        or selection["common_random_numbers"] is not True
     ):
-        raise NewStudyConfigError("MDCEV gamma intercept must be anchored at the training positive-allocation Q0.9 = 4 U")
+        raise NewStudyConfigError("MDCEV structure must be selected by 2019 MeanCost on the frozen CRN grid")
+    if int(mech["rank"]) not in ranks:
+        raise NewStudyConfigError("Selected MDCEV rank is outside the 2019 decision-cost grid")
+    if not any(
+        math.isclose(float(mech["gamma_intercept_anchor"]), value, rel_tol=0.0, abs_tol=1e-12) for value in anchors
+    ):
+        raise NewStudyConfigError("Selected gamma anchor is outside the 2019 decision-cost grid")
+    if int(mech["rank"]) != EXPECTED_SELECTED_MDCEV_RANK or not math.isclose(
+        float(mech["gamma_intercept_anchor"]),
+        EXPECTED_SELECTED_GAMMA_ANCHOR,
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    ):
+        raise NewStudyConfigError("The frozen 2019 validation winner is MDCEV rank=0 with gamma anchor=64")
+    if (
+        mech["gamma_intercept_mode"] != "fixed_validation_selected_anchor"
+        or mech["gamma_intercept_source"] != "validation_decision_cost_selection"
+    ):
+        raise NewStudyConfigError("MDCEV gamma anchor must be fixed by 2019 validation decision cost")
     if mech["error_scale"] != "estimated_mle":
-        raise NewStudyConfigError("MDCEV Gumbel scale must be estimated conditional on the empirical gamma anchor")
+        raise NewStudyConfigError(
+            "MDCEV Gumbel scale must be estimated conditional on the validation-selected gamma anchor"
+        )
     if (
         mech["day_shock"] != "normal_estimated_mle"
         or mech["quadrature"] != "fixed_gauss_hermite"
@@ -273,8 +356,9 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         raise NewStudyConfigError("The hospital MDCEV has no target inventory; G=280 belongs to the decision layer")
     if mech["patient_allocation_cap"] is not None:
         raise NewStudyConfigError("The hospital MDCEV has no structural patient-allocation cap")
-    if Path(str(mech["mdcev_artifact"])).name != "mech_mdcev_linear_rank2_gamma4_sigma_mle_gh61.npz":
-        raise NewStudyConfigError("MDCEV must use the linear-outside rank-two GH-61 artifact path")
+    mdcev_path = Path(str(mech["mdcev_artifact"]))
+    if mdcev_path.name != EXPECTED_MDCEV_ARTIFACT_NAME:
+        raise NewStudyConfigError("MDCEV artifact must identify the frozen train2013_2018 rank0/gamma64 model")
     if (int(mech["synthetic_pretrain_days"]), int(mech["synthetic_diagnostic_days"])) != (262144, 4096):
         raise NewStudyConfigError("MECH pretraining uses 262144 training days and 4096 diagnostic days")
     if int(mech["conditional_draws"]) != 2048 or int(mech["conditional_chunk_paths"]) != 256:

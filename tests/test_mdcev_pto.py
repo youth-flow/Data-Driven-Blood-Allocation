@@ -23,19 +23,42 @@ def _fold():
             **{name: [float(j), float(j + 1)] for j, name in enumerate(PATIENT_FEATURES)},
         }
     )
+    requested = []
+
+    def daily_split(split):
+        requested.append(("daily", split))
+        return daily.copy()
+
+    def order_split(split):
+        requested.append(("orders", split))
+        return orders.copy()
+
     return SimpleNamespace(
         eval_role="test",
-        split={"evaluation_start": "2020-01-01", "evaluation_end": "2020-11-30"},
+        evaluation_roles=("validation", "test"),
+        split={
+            "train_start": "2013-01-18",
+            "train_end": "2018-12-28",
+            "validation_start": "2019-01-01",
+            "validation_end": "2019-12-28",
+            "test_start": "2020-01-01",
+            "test_end": "2020-11-30",
+        },
         order_num_cols=list(PATIENT_FEATURES),
         day_cols=list(DAY_OPERATIONAL_FEATURES),
-        daily_split=lambda _: daily.copy(),
-        order_split=lambda _: orders.copy(),
+        daily_split=daily_split,
+        order_split=order_split,
+        requested=requested,
     )
 
 
 def test_predict_mdcev_pto_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
+    monkeypatch.setattr(
+        pto.MECHCalibration,
+        "load",
+        lambda _: SimpleNamespace(metadata={"train_start": "2013-01-18", "train_end": "2018-12-28"}),
+    )
     monkeypatch.setattr(
         pto.LinearMDCEVFit,
         "load",
@@ -56,8 +79,9 @@ def test_predict_mdcev_pto_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
             return np.array([1.0, 3.0, 2.0, 4.0]) + len(patients)
 
     monkeypatch.setattr(pto, "MECHDGP", FakeMechanism)
+    fold = _fold()
     result = pto.predict_mdcev_pto(
-        _fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4, chunk_paths=2, seed=17
+        fold, tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4, chunk_paths=2, seed=17
     )
     assert result.shape == (2, 1)
     assert result[:, 0].tolist() == [4.0, 6.0]
@@ -70,10 +94,15 @@ def test_predict_mdcev_pto_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
     assert calls[1][2] == 310.0
     assert calls[0][3] == {"draws": 4, "chunk_paths": 2, "seed": 17}
     assert calls[1][3]["seed"] == 18
+    assert fold.requested == [("daily", "test"), ("orders", "test")]
 
 
-def test_predict_mdcev_pto_rejects_nonprotocol_rank(monkeypatch, tmp_path):
-    monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
+def test_predict_mdcev_pto_accepts_validation_selected_non_two_rank(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        pto.MECHCalibration,
+        "load",
+        lambda _: SimpleNamespace(metadata={"train_start": "2013-01-18", "train_end": "2018-12-28"}),
+    )
     monkeypatch.setattr(
         pto.LinearMDCEVFit,
         "load",
@@ -84,12 +113,24 @@ def test_predict_mdcev_pto_rejects_nonprotocol_rank(monkeypatch, tmp_path):
             outside_good="linear",
         ),
     )
-    with pytest.raises(ValueError, match="rank at two"):
-        pto.predict_mdcev_pto(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)
+    class FakeMechanism:
+        def __init__(self, calibration, fitted):
+            assert fitted.selected_rank == 1
+
+        def simulate_conditional_demand(self, patients, day, inventory, **kwargs):
+            return np.arange(4, dtype=float)
+
+    monkeypatch.setattr(pto, "MECHDGP", FakeMechanism)
+    result = pto.predict_mdcev_pto(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)
+    assert result.shape == (2, 1)
 
 
 def test_predict_mdcev_pto_rejects_inventory_augmented_phi_day_dimension(monkeypatch, tmp_path):
-    monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
+    monkeypatch.setattr(
+        pto.MECHCalibration,
+        "load",
+        lambda _: SimpleNamespace(metadata={"train_start": "2013-01-18", "train_end": "2018-12-28"}),
+    )
     monkeypatch.setattr(
         pto.LinearMDCEVFit,
         "load",
@@ -101,4 +142,19 @@ def test_predict_mdcev_pto_rejects_inventory_augmented_phi_day_dimension(monkeyp
         ),
     )
     with pytest.raises(ValueError, match="22-dimensional"):
+        pto.predict_mdcev_pto(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)
+
+
+def test_predict_mdcev_pto_rejects_non_three_way_or_late_calibration(monkeypatch, tmp_path):
+    legacy = _fold()
+    legacy.evaluation_roles = ("test",)
+    with pytest.raises(ValueError, match="strict train/validation/test"):
+        pto.predict_mdcev_pto(legacy, tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)
+
+    monkeypatch.setattr(
+        pto.MECHCalibration,
+        "load",
+        lambda _: SimpleNamespace(metadata={"train_start": "2013-01-18", "train_end": "2019-12-28"}),
+    )
+    with pytest.raises(ValueError, match="end of 2018"):
         pto.predict_mdcev_pto(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)

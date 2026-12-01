@@ -43,6 +43,15 @@ DEFAULT_QUADRATURE_NODES = 61
 GUMBEL_MEAN = float(np.euler_gamma)
 MIN_GUMBEL_SCALE = 1e-4
 MIN_DAY_SHOCK_SCALE = 1e-6
+FIXED_GAMMA_INTERCEPT_MODE = "fixed_validation_selected_anchor"
+# Version-1/early version-2 artifacts called every fixed anchor "empirical",
+# even when the value was selected by held-out decision cost.  Keep that
+# spelling readable, but never emit it for a newly fitted model.
+LEGACY_FIXED_GAMMA_INTERCEPT_MODE = "fixed_empirical_anchor"
+FIXED_GAMMA_INTERCEPT_MODES = {
+    FIXED_GAMMA_INTERCEPT_MODE,
+    LEGACY_FIXED_GAMMA_INTERCEPT_MODE,
+}
 
 
 def effective_parameter_count(
@@ -734,7 +743,7 @@ class LinearMDCEVFit:
         if self.gamma_intercept_mode == "estimated_mle":
             if self.gamma_intercept_anchor is not None:
                 raise ValueError("Estimated gamma intercept cannot carry a fixed anchor")
-        elif self.gamma_intercept_mode == "fixed_empirical_anchor":
+        elif self.gamma_intercept_mode in FIXED_GAMMA_INTERCEPT_MODES:
             anchor = self.gamma_intercept_anchor
             fitted_anchor = math.exp(float(model.gamma_intercept.detach().cpu()))
             if (
@@ -838,7 +847,7 @@ class LinearMDCEVFit:
         if fitted.gamma_intercept_mode == "estimated_mle":
             if fitted.gamma_intercept_anchor is not None:
                 raise ValueError("Estimated gamma intercept cannot carry a fixed anchor")
-        elif fitted.gamma_intercept_mode == "fixed_empirical_anchor":
+        elif fitted.gamma_intercept_mode in FIXED_GAMMA_INTERCEPT_MODES:
             anchor = fitted.gamma_intercept_anchor
             state_anchor = math.exp(float(model.gamma_intercept.detach().cpu()))
             if (
@@ -864,13 +873,17 @@ def _sha256_file(path: Path) -> str:
 def packed_linear_mdcev_training_data(
     processed: str | Path,
     calibration,
+    train_end: str | pd.Timestamp | None = None,
 ) -> PackedLinearMDCEVData:
     """Build the full uncapped ``A- union A+`` MLE panel from derived data.
 
     The helper reads only privacy-safe processed tables.  It validates the
     exact 17/22 feature schema, uses the calibration's training-only scalers,
     requires patient quantities to aggregate exactly to daily demand, and
-    keeps raw opening inventory solely for the resource constraint.
+    keeps raw opening inventory solely for the resource constraint.  An
+    optional inclusive ``train_end`` cutoff is applied in memory.  When it is
+    omitted, the calibration's recorded training endpoint is used, preventing
+    a cutoff calibration from accidentally receiving later rows.
     """
 
     from .mech_calibration import DAY_OPERATIONAL_FEATURES, PATIENT_FEATURES
@@ -889,14 +902,27 @@ def packed_linear_mdcev_training_data(
     if schema.get("day_feature_cols") != DAY_OPERATIONAL_FEATURES:
         raise ValueError("Processed fold does not provide the exact 22 inventory-free day features")
     table_name = schema.get("mdcev_patient_day_table", "mdcev_patient_days.csv")
-    daily = pd.read_csv(processed / schema.get("daily_table", "daily_features.csv"))
-    rows = pd.read_csv(processed / table_name)
+    daily = pd.read_csv(
+        processed / schema.get("daily_table", "daily_features.csv"),
+        parse_dates=["decision_day"],
+    )
+    rows = pd.read_csv(processed / table_name, parse_dates=["decision_day"])
     daily = daily.loc[daily["split"].eq("train") & daily["supervised_eligible"].astype(bool)].copy()
     rows = rows.loc[rows["split"].eq("train") & rows["supervised_eligible"].astype(bool)].copy()
     if "order_label_observed" in rows:
         rows = rows.loc[rows["order_label_observed"].astype(bool)].copy()
-    daily["decision_day"] = daily["decision_day"].astype(str)
-    rows["decision_day"] = rows["decision_day"].astype(str)
+    effective_train_end = train_end
+    if effective_train_end is None:
+        effective_train_end = calibration.metadata.get("train_end")
+    if effective_train_end is not None:
+        try:
+            cutoff = pd.Timestamp(effective_train_end).normalize()
+        except (TypeError, ValueError) as error:
+            raise ValueError("train_end must be a valid date") from error
+        if cutoff.tzinfo is not None:
+            cutoff = cutoff.tz_localize(None)
+        daily = daily.loc[daily["decision_day"] <= cutoff].copy()
+        rows = rows.loc[rows["decision_day"] <= cutoff].copy()
     daily = daily.sort_values("decision_day", kind="stable").reset_index(drop=True)
     allowed_days = set(daily["decision_day"])
     order_columns = ["decision_day"] + (["order_key"] if "order_key" in rows else [])
@@ -1126,7 +1152,7 @@ def fit_linear_mdcev_rank(
         state_dict=_clone_state(model),
         converged=bool(converged),
         gamma_intercept_mode=(
-            "estimated_mle" if fixed_gamma_intercept is None else "fixed_empirical_anchor"
+            "estimated_mle" if fixed_gamma_intercept is None else FIXED_GAMMA_INTERCEPT_MODE
         ),
         gamma_intercept_anchor=(
             None if fixed_gamma_intercept is None else math.exp(float(fixed_gamma_intercept))

@@ -12,6 +12,7 @@ from axid_synthetic.linear_mdcev import (
     LinearOutsideMDCEV,
     PackedLinearMDCEVData,
     allocate_linear_mdcev,
+    packed_linear_mdcev_training_data,
 )
 from axid_synthetic.mdcev_ech import (
     GAUSS_HERMITE_NODES,
@@ -553,6 +554,119 @@ def _toy_calibration():
     )
 
 
+def _write_cutoff_processed(path):
+    path.mkdir()
+    schema = {
+        "order_num_cols": PATIENT_FEATURES,
+        "order_cat_cols": [],
+        "day_feature_cols": [
+            "dow_sin",
+            "dow_cos",
+            "doy_sin",
+            "doy_cos",
+            "is_weekend",
+            "n_orders",
+            "hb_mean",
+            "hb_p10",
+            "hct_mean",
+            "hct_p10",
+            "request_use_sum",
+            "request_use_p90",
+            "request_reserve_sum",
+            "request_reserve_p90",
+            "past_D_lag1",
+            "past_D_roll7_mean",
+            "past_D_roll7_std",
+            "past_D_lag7",
+            "past_D_new_lag1",
+            "past_D_new_roll7_mean",
+            "past_new_applications_count_lag1",
+            "past_new_applications_count_roll7_mean",
+        ],
+        "daily_table": "daily_features.csv",
+        "mdcev_patient_day_table": "mdcev_patient_days.csv",
+        "temporal": {"pipeline_sha256": "test-pipeline"},
+    }
+    (path / "data_feature_schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    (path / "manifest.json").write_text("{}", encoding="utf-8")
+    daily = pd.DataFrame(
+        {
+            "decision_day": ["2018-12-31", "2019-01-01"],
+            "split": ["train", "train"],
+            "supervised_eligible": [True, True],
+            "D": [2.0, 3.0],
+            "It": [20.0, 25.0],
+            **{column: [0.0, 1.0] for column in schema["day_feature_cols"]},
+        }
+    )
+    daily.to_csv(path / "daily_features.csv", index=False)
+    patient_template = {column: [0.0, 1.0] for column in PATIENT_FEATURES}
+    patient_template["delta"] = [1.0, 1.0]
+    patient_template["request_use"] = [2.0, 3.0]
+    patient_template["hb"] = [100.0, 110.0]
+    patient_template["hct"] = [30.0, 33.0]
+    patient_template["age"] = [50.0, 60.0]
+    patient_template["alt"] = [20.0, 25.0]
+    patients = pd.DataFrame(
+        {
+            "decision_day": ["2018-12-31", "2019-01-01"],
+            "order_key": ["a", "b"],
+            "real_demand": [2.0, 3.0],
+            "order_label_observed": [True, True],
+            "split": ["train", "train"],
+            "supervised_eligible": [True, True],
+            **patient_template,
+        }
+    )
+    patients.to_csv(path / "mdcev_patient_days.csv", index=False)
+
+
+def test_calibration_train_end_filters_in_memory_and_records_actual_endpoint(tmp_path, monkeypatch):
+    processed = tmp_path / "processed"
+    _write_cutoff_processed(processed)
+    base = _toy_calibration()
+    captured = {}
+
+    def capture_lag(cls, daily):
+        captured["lag_days"] = daily["decision_day"].dt.date.astype(str).tolist()
+        return base.lag
+
+    def capture_counts(cls, daily, patients):
+        captured["count_days"] = daily["decision_day"].dt.date.astype(str).tolist()
+        captured["patient_days"] = patients["decision_day"].dt.date.astype(str).tolist()
+        return base.counts
+
+    monkeypatch.setattr(LagStateModel, "fit", classmethod(capture_lag))
+    monkeypatch.setattr(CountModel, "fit", classmethod(capture_counts))
+    monkeypatch.setattr(PatientFeatureModel, "fit", classmethod(lambda cls, frame: base.patients))
+    monkeypatch.setattr(InventoryModel, "fit", classmethod(lambda cls, values: base.inventory))
+
+    calibration = MECHCalibration.fit(processed, train_end="2018-12-31")
+
+    assert captured == {
+        "lag_days": ["2018-12-31"],
+        "count_days": ["2018-12-31"],
+        "patient_days": ["2018-12-31"],
+    }
+    assert calibration.metadata["train_start"] == "2018-12-31"
+    assert calibration.metadata["train_end"] == "2018-12-31"
+    assert not (processed / "2013-2018").exists()
+
+
+def test_packed_training_data_infers_cutoff_from_calibration(tmp_path):
+    processed = tmp_path / "processed"
+    _write_cutoff_processed(processed)
+    calibration = _toy_calibration()
+    calibration.metadata["train_end"] = "2018-12-31"
+
+    packed = packed_linear_mdcev_training_data(processed, calibration)
+
+    assert packed.n_days == 1
+    assert packed.n_patients == 1
+    np.testing.assert_allclose(packed.y.detach().cpu().numpy(), [2.0])
+    np.testing.assert_allclose(packed.inventory.detach().cpu().numpy(), [20.0])
+
+
 def test_mdcev_day_standardization_appends_inventory_without_changing_raw_units():
     calibration = _toy_calibration()
     operational = np.vstack([np.zeros(22), np.ones(22)])
@@ -668,13 +782,34 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
     assert schema["patient_dose_cap"] is None
 
 
-def test_fit_wrapper_preserves_warm_start_gumbel_identification_mode(monkeypatch):
+def test_packed_wrapper_inherits_calibration_training_cutoff(monkeypatch):
     calibration = _toy_calibration()
-    model = LinearOutsideMDCEV(rank=2)
+    sentinel = object()
+    captured = {}
+
+    def capture(processed, fitted, *, train_end):
+        captured.update(processed=processed, calibration=fitted, train_end=train_end)
+        return sentinel
+
+    monkeypatch.setattr(generator_mech, "packed_linear_mdcev_training_data", capture)
+
+    result = generator_mech.packed_mdcev_training_data("processed", calibration)
+
+    assert result is sentinel
+    assert captured == {
+        "processed": "processed",
+        "calibration": calibration,
+        "train_end": calibration.metadata["train_end"],
+    }
+
+
+def test_fit_wrapper_preserves_arbitrary_selected_rank_and_warm_start_scale(monkeypatch):
+    calibration = _toy_calibration()
+    model = LinearOutsideMDCEV(rank=4)
     model.set_gumbel_scale(0.61)
     model.set_day_shock_scale(0.27)
     warm_artifact = MECHMDCEVFit(
-        selected_rank=2,
+        selected_rank=4,
         state={name: value.detach().numpy() for name, value in model.state_dict().items()},
         diagnostics=[],
         calibration_fingerprint=calibration.fingerprint(),
@@ -702,11 +837,21 @@ def test_fit_wrapper_preserves_warm_start_gumbel_identification_mode(monkeypatch
     fitted = generator_mech.fit_mdcev_from_processed(
         "unused",
         calibration,
+        ranks=(4,),
         warm_start_fit=warm_artifact,
     )
-    assert captured["data"] is packed and captured["rank"] == 2
+    assert captured["data"] is packed and captured["rank"] == 4
+    assert captured["warm_start"].rank == 4
     assert captured["warm_start"].gumbel_scale_mode == "estimated_mle"
     assert fitted.gumbel_scale_mode == "estimated_mle"
+
+
+def test_fit_wrapper_rejects_rank_search_or_invalid_rank():
+    calibration = _toy_calibration()
+    with pytest.raises(ValueError, match="exactly one"):
+        generator_mech.fit_mdcev_from_processed("unused", calibration, ranks=(0, 1))
+    with pytest.raises(ValueError, match="outside"):
+        generator_mech.fit_mdcev_from_processed("unused", calibration, ranks=(18,))
 
 
 def test_one_shared_day_shock_is_repeated_within_each_conditional_path(monkeypatch):

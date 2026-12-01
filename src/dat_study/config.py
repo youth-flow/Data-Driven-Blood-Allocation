@@ -12,7 +12,7 @@ METHODS = (
     "GBQR",
     "DeepQR",
 )
-FOLDS = ("final2020",)
+FOLDS = ("study2019_2020",)
 
 
 def _merge(base, updates):

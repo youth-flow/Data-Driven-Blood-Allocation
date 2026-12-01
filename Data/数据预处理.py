@@ -24,8 +24,10 @@ import pandas as pd
 
 RED_CELL_CATEGORY_CODES = {"HX", "XS", "XS1", "FD", "XH", "JX", "BJ", "FU", "FJ"}
 START_DAY = pd.Timestamp("2013-01-01")
-TRAIN_END_DAY = pd.Timestamp("2019-12-28")
-CUTOFF_DAY = pd.Timestamp("2020-01-01")
+TRAIN_END_DAY = pd.Timestamp("2018-12-28")
+VALIDATION_START_DAY = pd.Timestamp("2019-01-01")
+VALIDATION_END_DAY = pd.Timestamp("2019-12-28")
+TEST_START_DAY = pd.Timestamp("2020-01-01")
 MAX_ORDER_AGE_DAYS = 3
 VISIBLE_DELTAS = (1, 2, 3)
 MAX_REQUEST_AMOUNT = 20.0
@@ -532,8 +534,67 @@ REQUEST_COLUMNS = {
 }
 INVENTORY_COLUMNS = {"血液类别", "血液名称", "ABO血型", "单位", "血量", "入库日期", "出库日期", "失效日期"}
 FOLDS = {
+    # Hyperparameter selection is separated from the frozen 2020 test fold.
+    # The three-day gap prevents the same delta=1..3 request snapshot from
+    # appearing on both sides of the train/evaluation boundary.
+    "selection2019": ("2018-12-28", "2019-01-01", "2019-12-28", "validation"),
     "final2020": ("2019-12-28", "2020-01-01", "2020-11-30", "test"),
 }
+THREE_PERIOD_FOLDS = {
+    "study2019_2020": {
+        "train_end": "2018-12-28",
+        "validation": ("2019-01-01", "2019-12-28"),
+        "test": ("2020-01-01", "2020-11-30"),
+    }
+}
+# ``--fold all`` means every active protocol, not every historical fold.
+# The two single-evaluation folds above remain available only when named
+# explicitly so old derived artifacts can still be audited without making
+# 2013--2019 training part of a new run.
+ACTIVE_FOLDS = tuple(THREE_PERIOD_FOLDS)
+
+
+def fold_periods(name):
+    """Return one training endpoint and ordered, mutually separated evaluations."""
+
+    if name in FOLDS:
+        train_end, eval_start, eval_end, role = FOLDS[name]
+        periods = {role: (pd.Timestamp(eval_start), pd.Timestamp(eval_end))}
+    elif name in THREE_PERIOD_FOLDS:
+        definition = THREE_PERIOD_FOLDS[name]
+        train_end = definition["train_end"]
+        periods = {
+            role: (pd.Timestamp(window[0]), pd.Timestamp(window[1]))
+            for role, window in definition.items()
+            if role != "train_end"
+        }
+    else:
+        raise ValueError(f"Unknown preprocessing fold: {name}")
+    train_end = pd.Timestamp(train_end)
+    previous_end = train_end
+    for role, (period_start, period_end) in periods.items():
+        if role not in {"validation", "test"} or period_end < period_start:
+            raise ValueError(f"Invalid {role} period for preprocessing fold {name}")
+        if (period_start - previous_end).days != 4:
+            raise ValueError(f"Preprocessing fold {name} must keep a three-day boundary gap")
+        previous_end = period_end
+    return train_end, periods
+
+
+def split_labels(decision_days, train_start, train_end, evaluation_periods):
+    """Assign train/gap/validation/test labels without fitting on held-out dates."""
+
+    days = pd.to_datetime(pd.Series(decision_days), errors="coerce")
+    if days.isna().any():
+        raise ValueError("Split labels require valid decision dates")
+    labels = pd.Series("future", index=days.index, dtype=object)
+    labels.loc[days.between(pd.Timestamp(train_start), pd.Timestamp(train_end))] = "train"
+    previous_end = pd.Timestamp(train_end)
+    for role, (period_start, period_end) in evaluation_periods.items():
+        labels.loc[days.gt(previous_end) & days.lt(period_start)] = "gap"
+        labels.loc[days.between(period_start, period_end)] = role
+        previous_end = period_end
+    return labels
 
 
 def file_hash(path):
@@ -632,8 +693,7 @@ def add_calendar(daily):
 
 def export_fold(out_dir, name, req, snapshots, daily_base, history, order_keys, source_hashes, start, end):
 
-    train_end_text, eval_start_text, eval_end_text, role = FOLDS[name]
-    train_end, eval_start, eval_end = map(pd.Timestamp, (train_end_text, eval_start_text, eval_end_text))
+    train_end, evaluation_periods = fold_periods(name)
     fit_indices = snapshots.loc[snapshots.decision_day.between(start, train_end), "order_idx"].unique()
     fit_mask = pd.Series(req.index.isin(fit_indices), index=req.index)
     features, feature_state = build_order_features(req, fit_mask)
@@ -650,17 +710,14 @@ def export_fold(out_dir, name, req, snapshots, daily_base, history, order_keys, 
     daily = pd.concat([daily, calendar_features], axis=1)
     daily = daily.merge(history, on="decision_day", how="left", validate="one_to_one")
     history_cols = [c for c in history if c != "decision_day"]
-    train_day = daily.decision_day.between(start, train_end)
     day_cols = list(calendar_features) + aggregate_cols + history_cols
     complete_history = daily[history_cols].notna().all(axis=1)
     daily = daily.loc[complete_history].copy().reset_index(drop=True)
-    train_day = daily.decision_day.between(start, train_end)
-    daily["split"] = "future"
-    daily.loc[train_day, "split"] = "train"
-    daily.loc[daily.decision_day.gt(train_end) & daily.decision_day.lt(eval_start), "split"] = "gap"
-    daily.loc[daily.decision_day.between(eval_start, eval_end), "split"] = role
+    daily["split"] = split_labels(daily["decision_day"], start, train_end, evaluation_periods).to_numpy()
     daily["supervised_eligible"] = (
-        daily.demand_observed & daily.inventory_observed & daily["split"].isin(["train", role])
+        daily.demand_observed
+        & daily.inventory_observed
+        & daily["split"].isin(["train", *evaluation_periods])
     )
     daily["test_is_retrospective"] = daily["split"].eq("test")
     all_rows = all_rows.loc[all_rows["decision_day"].isin(daily["decision_day"])].copy()
@@ -704,9 +761,7 @@ def export_fold(out_dir, name, req, snapshots, daily_base, history, order_keys, 
         start,
         end,
         train_end,
-        eval_start,
-        eval_end,
-        role,
+        evaluation_periods,
     )
 
 
@@ -725,9 +780,7 @@ def finish_export(
     start,
     end,
     train_end,
-    eval_start,
-    eval_end,
-    role,
+    evaluation_periods,
 ):
     train_day = daily.decision_day.between(start, train_end)
     train_rows = rows.decision_day.between(start, train_end)
@@ -753,13 +806,31 @@ def finish_export(
     split = {
         "train_start": str(start.date()),
         "train_end": str(train_end.date()),
-        "evaluation_start": str(eval_start.date()),
-        "evaluation_end": str(eval_end.date()),
-        "evaluation_role": role,
         "boundary_separation_days": 3,
-        "evaluation_is_retrospective": role == "test",
         "split_key": "target_day",
     }
+    if len(evaluation_periods) == 1:
+        role, (eval_start, eval_end) = next(iter(evaluation_periods.items()))
+        split.update(
+            evaluation_start=str(eval_start.date()),
+            evaluation_end=str(eval_end.date()),
+            evaluation_role=role,
+            evaluation_is_retrospective=role == "test",
+        )
+    else:
+        if set(evaluation_periods) != {"validation", "test"}:
+            raise ValueError("A multi-period fold requires validation and test windows")
+        validation_start, validation_end = evaluation_periods["validation"]
+        test_start, test_end = evaluation_periods["test"]
+        split.update(
+            validation_start=str(validation_start.date()),
+            validation_end=str(validation_end.date()),
+            test_start=str(test_start.date()),
+            test_end=str(test_end.date()),
+            evaluation_roles=["validation", "test"],
+            validation_is_retrospective=False,
+            test_is_retrospective=True,
+        )
     identity = {
         "format": "morning_t_v1",
         "start_day": str(start.date()),
@@ -973,7 +1044,7 @@ def main(argv=None):
 
     parser = argparse.ArgumentParser(description="Create separate local morning-t preprocessing folds.")
     parser.add_argument("--output", type=Path, default=None)
-    parser.add_argument("--fold", choices=["all", *FOLDS], default="all")
+    parser.add_argument("--fold", choices=["all", *FOLDS, *THREE_PERIOD_FOLDS], default="all")
     parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     args = parser.parse_args(argv)
     data_root = args.data_root.resolve()
@@ -1018,7 +1089,8 @@ def main(argv=None):
         },
     )
     summaries = {}
-    for name in list(FOLDS) if args.fold == "all" else [args.fold]:
+    available_folds = list(ACTIVE_FOLDS)
+    for name in available_folds if args.fold == "all" else [args.fold]:
         summaries[name] = export_fold(
             output, name, req, snapshots, daily, history, order_keys, hashes_before, start, end
         )

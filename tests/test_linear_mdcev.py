@@ -177,7 +177,11 @@ def test_slack_likelihood_rejects_binding_observation() -> None:
         raise AssertionError("Binding observations must not enter the slack likelihood")
 
 
-def test_linear_fit_artifact_roundtrip(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "anchor_mode",
+    ["fixed_validation_selected_anchor", "fixed_empirical_anchor"],
+)
+def test_linear_fit_artifact_roundtrip(tmp_path, anchor_mode) -> None:
     model = LinearOutsideMDCEV(patient_dim=17, day_dim=22, rank=2)
     model.reset_parameters(seed=19)
     with torch.no_grad():
@@ -196,7 +200,7 @@ def test_linear_fit_artifact_roundtrip(tmp_path) -> None:
         observation_bin_width=0.5,
         state_dict={name: value.detach().clone() for name, value in model.state_dict().items()},
         converged=True,
-        gamma_intercept_mode="fixed_empirical_anchor",
+        gamma_intercept_mode=anchor_mode,
         gamma_intercept_anchor=4.0,
     )
     artifact = LinearMDCEVFit.from_rank_fit(fitted, "a" * 64)
@@ -209,7 +213,7 @@ def test_linear_fit_artifact_roundtrip(tmp_path) -> None:
     assert restored.hospital_target_inventory is None
     assert restored.phi_day_dimension == 22
     assert restored.selected_rank == 2
-    assert restored.gamma_intercept_mode == "fixed_empirical_anchor"
+    assert restored.gamma_intercept_mode == anchor_mode
     assert restored.gamma_intercept_anchor == 4.0
     for name, expected in model.state_dict().items():
         torch.testing.assert_close(restored.build_model().state_dict()[name], expected)
@@ -225,11 +229,27 @@ def test_fixed_gamma_anchor_must_match_model_state(tmp_path) -> None:
         calibration_fingerprint="a" * 64,
         gumbel_scale=float(model.gumbel_scale.detach()),
         day_shock_scale=float(model.day_shock_scale.detach()),
-        gamma_intercept_mode="fixed_empirical_anchor",
+        gamma_intercept_mode="fixed_validation_selected_anchor",
         gamma_intercept_anchor=4.0,
     )
     with pytest.raises(ValueError, match="gamma anchor"):
         fit.save(tmp_path / "bad_anchor.npz")
+
+
+def test_new_fixed_gamma_fit_uses_validation_selected_mode() -> None:
+    fitted = linear_module.fit_linear_mdcev_rank(
+        _small_data(),
+        rank=0,
+        starts=1,
+        adam_steps=0,
+        lbfgs_steps=0,
+        quadrature_nodes=7,
+        validation_nodes=9,
+        fixed_gamma_intercept=math.log(4.0),
+    )
+
+    assert fitted.gamma_intercept_mode == "fixed_validation_selected_anchor"
+    assert fitted.gamma_intercept_anchor == pytest.approx(4.0)
 
 
 def test_rank_expansion_keeps_new_bilinear_channel_nonzero() -> None:

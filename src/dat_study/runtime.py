@@ -90,7 +90,21 @@ def cpu_state(model):
 def prepare_fit(data, config, recipe=None):
     seed_everything(config["seed"])
     torch.set_num_threads(config["training"]["threads"])
-    training, evaluation = DailySets(data, "train"), DailySets(data, "eval")
-    validation = evaluation if data.eval_role == "validation" else None
+    roles = tuple(getattr(data, "evaluation_roles", (data.eval_role,)))
+    training = DailySets(data, "train")
+    if "test" in roles:
+        # Three-period real folds expose the frozen 2020 test set explicitly.
+        # Legacy test folds continue to resolve to the same rows.
+        evaluation = DailySets(data, "test")
+    else:
+        evaluation = DailySets(data, "eval")
+    if "validation" in roles and "test" in roles:
+        # Never alias validation to test in a three-period fold.  A legacy
+        # validation-only fold is handled by the existing evaluation object.
+        validation = DailySets(data, "validation")
+    elif "validation" in roles:
+        validation = evaluation
+    else:
+        validation = None
     epochs = int(config["training"]["epochs"])
     return training, evaluation, validation, epochs

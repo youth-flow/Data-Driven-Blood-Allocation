@@ -18,6 +18,7 @@ import pandas as pd
 
 
 from 数据预处理 import (
+    ACTIVE_FOLDS,
     build_demand,
     build_history,
     build_inventory,
@@ -25,6 +26,8 @@ from 数据预处理 import (
     normalize_requests,
     build_order_features,
     candidate_aggregates,
+    fold_periods,
+    split_labels,
 )
 
 
@@ -57,6 +60,42 @@ def test_negated_transfusion_history_is_not_a_positive_exposure():
     features, _ = build_order_features(req, pd.Series(True, index=req.index))
     lookup = dict(zip(req["synthetic_case"], features["prior_transfusion_exposure"]))
     assert lookup == {"negative": 0, "positive": 1}
+
+
+def test_three_period_study_fold_keeps_validation_and_test_independent():
+    assert ACTIVE_FOLDS == ("study2019_2020",)
+    train_end, evaluations = fold_periods("study2019_2020")
+    assert train_end == pd.Timestamp("2018-12-28")
+    assert list(evaluations) == ["validation", "test"]
+    assert evaluations == {
+        "validation": (pd.Timestamp("2019-01-01"), pd.Timestamp("2019-12-28")),
+        "test": (pd.Timestamp("2020-01-01"), pd.Timestamp("2020-11-30")),
+    }
+    days = pd.to_datetime(
+        [
+            "2018-12-28",
+            "2018-12-29",
+            "2018-12-31",
+            "2019-01-01",
+            "2019-12-28",
+            "2019-12-29",
+            "2019-12-31",
+            "2020-01-01",
+            "2020-11-30",
+        ]
+    )
+    labels = split_labels(days, "2013-01-18", train_end, evaluations)
+    assert labels.tolist() == [
+        "train",
+        "gap",
+        "gap",
+        "validation",
+        "validation",
+        "gap",
+        "gap",
+        "test",
+        "test",
+    ]
 
 
 def test_script_runs_alone_and_refuses_existing_output(tmp_path):

@@ -263,7 +263,11 @@ MECHMDCEVFit = LinearMDCEVFit
 def packed_mdcev_training_data(processed: str | Path, calibration: MECHCalibration) -> PackedLinearMDCEVData:
     """Form the full uncapped :math:`A_t` panel for the linear hospital layer."""
 
-    return packed_linear_mdcev_training_data(processed, calibration)
+    return packed_linear_mdcev_training_data(
+        processed,
+        calibration,
+        train_end=calibration.metadata.get("train_end"),
+    )
 
 
 def fit_mdcev_from_processed(
@@ -273,20 +277,30 @@ def fit_mdcev_from_processed(
     warm_start_fit: MECHMDCEVFit | None = None,
     **fit_options,
 ) -> MECHMDCEVFit:
-    """Estimate the fixed-rank linear-outside MDCEV from the processed fold."""
+    """Estimate one validation-selected linear-outside MDCEV rank.
 
-    if tuple(ranks) != (2,):
-        raise ValueError("The current MECH-DGP protocol fixes the MDCEV interaction rank at two")
+    ``ranks`` remains a sequence for source compatibility with the retired
+    rank-search wrapper, but the current protocol requires exactly one rank:
+    structure selection is completed on the validation period before this
+    training-only fit is invoked.
+    """
+
+    requested = tuple(int(rank) for rank in ranks)
+    if len(requested) != 1:
+        raise ValueError("MECH-DGP fitting requires exactly one validation-selected rank")
+    selected_rank = requested[0]
+    if not 0 <= selected_rank <= min(len(PATIENT_FEATURES), len(DAY_OPERATIONAL_FEATURES)):
+        raise ValueError("The validation-selected MDCEV rank is outside the feature dimensions")
     data = packed_mdcev_training_data(processed, calibration)
     if warm_start_fit is not None:
         if (
             not isinstance(warm_start_fit, LinearMDCEVFit)
-            or warm_start_fit.selected_rank != 2
+            or warm_start_fit.selected_rank != selected_rank
             or warm_start_fit.calibration_fingerprint != calibration.fingerprint()
         ):
             raise ValueError("Warm-start MDCEV artifact is incompatible with the requested fit")
         warm_start = LinearRankFit(
-            rank=2,
+            rank=selected_rank,
             log_likelihood=float("nan"),
             bic=float("nan"),
             effective_parameters=0,
@@ -315,7 +329,7 @@ def fit_mdcev_from_processed(
     unexpected = retired.intersection(fit_options)
     if unexpected:
         raise TypeError(f"Retired bounded-MDCEV options are not supported: {sorted(unexpected)}")
-    selected = fit_linear_mdcev_rank(data, rank=2, warm_start=warm_start, **fit_options)
+    selected = fit_linear_mdcev_rank(data, rank=selected_rank, warm_start=warm_start, **fit_options)
     if require_convergence and not selected.converged:
         raise RuntimeError(f"Linear-outside MDCEV fit did not converge: {selected.gradient_inf}")
     return LinearMDCEVFit.from_rank_fit(selected, calibration.fingerprint())

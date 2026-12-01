@@ -21,16 +21,28 @@ def _raw_config():
 def test_new_study_config_freezes_data_decision_and_algorithms():
     config = load_new_study_config(CONFIG_PATH, repo_root=ROOT)
 
-    assert config["data"]["fold"] == "final2020"
+    assert config["data"]["fold"] == "study2019_2020"
+    assert str(config["data"]["train_end"]) == "2018-12-28"
+    assert str(config["data"]["validation_start"]) == "2019-01-01"
+    assert str(config["data"]["validation_end"]) == "2019-12-28"
     assert str(config["data"]["test_start"]) == "2020-01-01"
     assert str(config["data"]["test_end"]) == "2020-11-30"
-    assert config["data"]["training_protocol"] == "fixed_steps_no_validation"
-    assert config["mech"]["rank"] == 2
+    assert config["data"]["training_protocol"] == "train_2013_2018_validate_2019_test_2020"
+    assert config["mech"]["rank"] == 0
     assert config["mech"]["outside_good"] == "linear"
-    assert config["mech"]["gamma_intercept_mode"] == "fixed_empirical_anchor"
-    assert config["mech"]["gamma_intercept_source"] == "train_positive_allocation_quantile"
-    assert config["mech"]["gamma_intercept_anchor"] == 4.0
-    assert config["mech"]["gamma_anchor_quantile"] == 0.9
+    assert config["mech"]["gamma_intercept_mode"] == "fixed_validation_selected_anchor"
+    assert config["mech"]["gamma_intercept_source"] == "validation_decision_cost_selection"
+    assert config["mech"]["gamma_intercept_anchor"] == 64.0
+    assert config["mech"]["selection"] == {
+        "metric": "MeanCost",
+        "eligibility": "formal_MLE_converged",
+        "rank_candidates": [0, 1, 2, 4, 8],
+        "gamma_anchor_candidates": [2.0, 3.0, 4.0, 4.5, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0],
+        "screen_draws": 512,
+        "final_draws": 2048,
+        "common_random_numbers": True,
+    }
+    assert config["mech"]["mdcev_artifact"].endswith("mech_mdcev_train2013_2018_rank0_gamma64_sigma_mle_gh61.npz")
     assert config["mech"]["error_scale"] == "estimated_mle"
     assert config["mech"]["quadrature"] == "fixed_gauss_hermite"
     assert config["mech"]["gauss_hermite_nodes"] == 61
@@ -91,8 +103,18 @@ def test_new_study_config_defines_p1_p2_p3_and_two_service_metrics():
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
-        (lambda value: value["mech"].update(rank=1), "rank is frozen at 2"),
-        (lambda value: value["mech"].update(gamma_intercept_anchor=5.0), "gamma intercept"),
+        (lambda value: value["mech"].update(rank=3), "outside the 2019 decision-cost grid"),
+        (lambda value: value["mech"].update(gamma_intercept_anchor=5.0), "outside the 2019 decision-cost grid"),
+        (lambda value: value["mech"].update(rank=1), "frozen 2019 validation winner"),
+        (lambda value: value["mech"].update(gamma_intercept_anchor=48.0), "frozen 2019 validation winner"),
+        (
+            lambda value: value["mech"]["selection"].update(eligibility="all_candidates"),
+            "frozen CRN grid",
+        ),
+        (
+            lambda value: value["mech"].update(mdcev_artifact="outputs/new/artifacts/old.npz"),
+            "frozen train2013_2018 rank0/gamma64",
+        ),
         (
             lambda value: value["mech"].update(error_scale="fixed_identification_normalization"),
             "estimated conditional",
@@ -101,7 +123,13 @@ def test_new_study_config_defines_p1_p2_p3_and_two_service_metrics():
         (lambda value: value["mech"].update(inventory_enters_phi=True), "inventory"),
         (lambda value: value["mech"].update(hospital_target_inventory=280.0), "no target inventory"),
         (lambda value: value["mech"].update(patient_allocation_cap=20.0), "no structural"),
-        (lambda value: value["data"].update(test_start="2019-01-01"), "test window"),
+        (lambda value: value["data"].update(train_end="2019-12-28"), "frozen protocol"),
+        (lambda value: value["data"].update(validation_start="2019-01-02"), "frozen protocol"),
+        (lambda value: value["data"].update(test_start="2019-01-01"), "frozen protocol"),
+        (
+            lambda value: value["data"].update(training_protocol="fixed_steps_no_validation"),
+            "independent validation and test",
+        ),
         (lambda value: value["theory"].update(performance_comparisons=True), "no performance comparisons"),
         (lambda value: value["evaluation"]["metrics"].append("P_Oracle"), "exclude P_Oracle"),
     ],
@@ -119,7 +147,7 @@ def test_new_study_config_rejects_design_drift(mutate, message):
         (["theory"], {"command": "theory", "scope": "controlled_theory_only"}),
         (
             ["bridge", "--stage", "fit-mdcev"],
-            {"command": "bridge", "stage": "fit-mdcev", "mdcev_rank": 2},
+            {"command": "bridge", "stage": "fit-mdcev", "mdcev_rank": 0},
         ),
         (["real", "--group", "all"], {"command": "real", "protocols": ["P1", "P2", "P3"]}),
         (
@@ -140,6 +168,8 @@ def test_new_study_cli_dry_run_is_side_effect_free(arguments, expected):
     plan = json.loads(completed.stdout)
     for key, value in expected.items():
         assert plan[key] == value
+    assert plan["train_window"] == ["2013-01-18", "2018-12-28"]
+    assert plan["validation_window"] == ["2019-01-01", "2019-12-28"]
     assert plan["test_window"] == ["2020-01-01", "2020-11-30"]
     assert plan["synthetic_pretrain_days"] == 262144
     assert plan["dat_pretraining"]["steps"] == 4096

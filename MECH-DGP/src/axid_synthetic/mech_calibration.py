@@ -671,7 +671,15 @@ class MECHCalibration:
     metadata: dict[str, Any]
 
     @classmethod
-    def fit(cls, processed: str | Path) -> "MECHCalibration":
+    def fit(cls, processed: str | Path, train_end: str | pd.Timestamp | None = None) -> "MECHCalibration":
+        """Fit aggregate calibration state on eligible training days.
+
+        ``train_end`` is an optional inclusive decision-date cutoff.  The
+        filtering is performed only in memory; no row-level subset is written
+        to disk.  This supports a validation split inside the preprocessing
+        pipeline's original ``train`` period without changing source files.
+        """
+
         processed = Path(processed)
         schema = json.loads((processed / "data_feature_schema.json").read_text(encoding="utf-8-sig"))
         if schema.get("order_num_cols") != PATIENT_FEATURES:
@@ -694,6 +702,14 @@ class MECHCalibration:
         ]
         patient_days = pd.read_csv(full_path, usecols=patient_columns, parse_dates=["decision_day"])
         daily = daily.loc[daily["split"].eq("train") & daily["supervised_eligible"].astype(bool)].copy()
+        if train_end is not None:
+            try:
+                cutoff = pd.Timestamp(train_end).normalize()
+            except (TypeError, ValueError) as error:
+                raise ValueError("train_end must be a valid date") from error
+            if cutoff.tzinfo is not None:
+                cutoff = cutoff.tz_localize(None)
+            daily = daily.loc[daily["decision_day"] <= cutoff].copy()
         patient_days = patient_days.loc[
             patient_days["split"].eq("train")
             & patient_days["supervised_eligible"].astype(bool)
@@ -702,10 +718,11 @@ class MECHCalibration:
         ].copy()
         if daily.empty or patient_days.empty:
             raise ValueError("No eligible training rows for MECH-DGP calibration")
+        actual_train_start = daily["decision_day"].min().date().isoformat()
+        actual_train_end = daily["decision_day"].max().date().isoformat()
         patient_values = _finite(patient_days, PATIENT_FEATURES)
         visible_patient_values = _finite(patient_days.loc[patient_days["delta"].isin([1, 2, 3])], PATIENT_FEATURES)
         day_values = _finite(daily, DAY_OPERATIONAL_FEATURES)
-        split_manifest = json.loads((processed / "split_manifest.json").read_text(encoding="utf-8-sig"))
         return cls(
             LagStateModel.fit(daily),
             CountModel.fit(daily, patient_days),
@@ -721,8 +738,8 @@ class MECHCalibration:
                 "name": NAME,
                 "short_name": SHORT_NAME,
                 "version": 1,
-                "train_start": split_manifest["train_start"],
-                "train_end": split_manifest["train_end"],
+                "train_start": actual_train_start,
+                "train_end": actual_train_end,
                 "patient_dimension": len(PATIENT_FEATURES),
                 "day_dimension": len(DAY_FEATURES),
                 "history_dimension": len(HISTORY_FEATURES),

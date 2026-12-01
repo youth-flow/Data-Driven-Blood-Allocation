@@ -1,4 +1,8 @@
-"""Frozen-2020 P1/P2/P3 real-study orchestration."""
+"""Three-period P1/P2/P3 real-study orchestration.
+
+Models are fitted on 2013--2018, selected on 2019 validation data, and
+evaluated once on the untouched 2020 test period.
+"""
 
 from __future__ import annotations
 
@@ -58,13 +62,18 @@ def _mdcev_provenance(config):
     fitted = LinearMDCEVFit.load(path)
     scale = float(fitted.gumbel_scale)
     day_scale = float(fitted.day_shock_scale)
+    selected_rank = int(config["mech"]["rank"])
     anchor = float(config["mech"]["gamma_intercept_anchor"])
-    anchor_quantile = float(config["mech"]["gamma_anchor_quantile"])
+    selection = config["mech"]["selection"]
     if (
-        config["mech"].get("gamma_intercept_mode") != "fixed_empirical_anchor"
-        or config["mech"].get("gamma_intercept_source") != "train_positive_allocation_quantile"
-        or not np.isclose(anchor, 4.0, rtol=0.0, atol=1e-12)
-        or not np.isclose(anchor_quantile, 0.9, rtol=0.0, atol=1e-12)
+        config["mech"].get("gamma_intercept_mode") != "fixed_validation_selected_anchor"
+        or config["mech"].get("gamma_intercept_source") != "validation_decision_cost_selection"
+        or selection.get("metric") != "MeanCost"
+        or selected_rank not in {int(value) for value in selection.get("rank_candidates", [])}
+        or not any(
+            np.isclose(anchor, float(value), rtol=0.0, atol=1e-12)
+            for value in selection.get("gamma_anchor_candidates", [])
+        )
         or config["mech"].get("error_scale") != "estimated_mle"
         or config["mech"].get("day_shock") != "normal_estimated_mle"
         or config["mech"].get("outside_good") != "linear"
@@ -72,11 +81,11 @@ def _mdcev_provenance(config):
         or int(config["mech"].get("phi_day_dim", -1)) != 22
         or config["mech"].get("hospital_target_inventory") is not None
         or config["mech"].get("patient_allocation_cap") is not None
-        or int(fitted.selected_rank) != 2
+        or int(fitted.selected_rank) != selected_rank
         or fitted.phi_day_dimension != 22
         or getattr(fitted, "inventory_enters_phi", False)
         or getattr(fitted, "outside_good", "linear") != "linear"
-        or fitted.gamma_intercept_mode != "fixed_empirical_anchor"
+        or fitted.gamma_intercept_mode != "fixed_validation_selected_anchor"
         or not np.isclose(float(fitted.gamma_intercept_anchor), anchor, rtol=0.0, atol=1e-12)
         or fitted.gumbel_scale_mode != "estimated_mle"
         or fitted.day_shock_scale_mode != "normal_estimated_mle"
@@ -85,11 +94,13 @@ def _mdcev_provenance(config):
         or not np.isfinite(day_scale)
         or day_scale <= 0
     ):
-        raise ValueError("The study requires the empirical gamma anchor and positive estimated disturbance scales")
+        raise ValueError(
+            "The study requires the validation-selected gamma anchor and positive estimated disturbance scales"
+        )
     return {
         "mdcev_artifact": str(path),
         "mdcev_artifact_sha256": sha256(path),
-        "mdcev_rank": 2,
+        "mdcev_rank": selected_rank,
         "phi_day_dimension": fitted.phi_day_dimension,
         "inventory_enters_phi": False,
         "outside_good": "linear",
@@ -98,8 +109,12 @@ def _mdcev_provenance(config):
         "gamma_intercept_mode": config["mech"]["gamma_intercept_mode"],
         "gamma_intercept_source": config["mech"]["gamma_intercept_source"],
         "gamma_intercept_anchor": anchor,
-        "gamma_anchor_quantile": anchor_quantile,
         "gamma_anchor_source": config["mech"]["gamma_intercept_source"],
+        "selection_metric": selection["metric"],
+        "selection_period": [
+            str(config["data"]["validation_start"]),
+            str(config["data"]["validation_end"]),
+        ],
         "error_scale": "estimated_mle",
         "gumbel_scale_mode": fitted.gumbel_scale_mode,
         "gumbel_scale": scale,
@@ -117,15 +132,20 @@ def _validate_real_fold(config, data):
     checks = {
         "train_start": expected["train_start"],
         "train_end": expected["train_end"],
-        "evaluation_start": expected["test_start"],
-        "evaluation_end": expected["test_end"],
-        "evaluation_role": "test",
+        "validation_start": expected["validation_start"],
+        "validation_end": expected["validation_end"],
+        "test_start": expected["test_start"],
+        "test_end": expected["test_end"],
     }
     for key, value in checks.items():
         if str(split.get(key)) != str(value):
             raise ValueError(f"Frozen real-data boundary mismatch for {key}")
-    if expected.get("training_protocol") != "fixed_steps_no_validation":
-        raise ValueError("The final 2020 test permits only fixed_steps_no_validation")
+    if set(split.get("evaluation_roles", [])) != {"validation", "test"}:
+        raise ValueError("The real-data fold must expose independent 2019 validation and 2020 test periods")
+    if int(split.get("boundary_separation_days", -1)) != 3:
+        raise ValueError("The real-data fold must preserve both three-day request-overlap gaps")
+    if expected.get("training_protocol") != "train_2013_2018_validate_2019_test_2020":
+        raise ValueError("The real study requires the strict train/validation/test protocol")
     if len(data.order_num_cols) != int(expected["patient_dim"]):
         raise ValueError("Patient feature dimension differs from the frozen study")
     if len(data.day_cols) != int(expected["operational_day_dim"]):
@@ -268,10 +288,10 @@ def _transfer_settings(config, cell):
             and provenance.get("mdcev_artifact_sha256") == mdcev["mdcev_artifact_sha256"]
             and provenance.get("gamma_intercept_mode") == mdcev["gamma_intercept_mode"]
             and provenance.get("gamma_intercept_source") == mdcev["gamma_intercept_source"]
-            and np.isclose(
-                float(provenance.get("gamma_intercept_anchor", np.nan)), mdcev["gamma_intercept_anchor"]
-            )
-            and np.isclose(float(provenance.get("gamma_anchor_quantile", np.nan)), mdcev["gamma_anchor_quantile"])
+            and np.isclose(float(provenance.get("gamma_intercept_anchor", np.nan)), mdcev["gamma_intercept_anchor"])
+            and int(provenance.get("mdcev_rank", -1)) == mdcev["mdcev_rank"]
+            and provenance.get("selection_metric") == mdcev["selection_metric"]
+            and provenance.get("selection_period") == mdcev["selection_period"]
             and provenance.get("error_scale") == mdcev["error_scale"]
             and provenance.get("gumbel_scale_mode") == mdcev["gumbel_scale_mode"]
             and np.isclose(float(provenance.get("gumbel_scale", np.nan)), mdcev["gumbel_scale"])
@@ -304,7 +324,7 @@ def run_bridge_pretrain(config, smoke=False):
     if not (
         int(generation.get("n_train", -1)) == expected_train
         and int(generation.get("n_test", -1)) == expected_eval
-        and int(generation.get("mdcev_rank", -1)) == 2
+        and int(generation.get("mdcev_rank", -1)) == mdcev["mdcev_rank"]
         and int(generation.get("phi_day_dim", -1)) == mdcev["phi_day_dimension"]
         and generation.get("inventory_enters_phi") is False
         and generation.get("outside_good") == "linear"
@@ -314,9 +334,7 @@ def run_bridge_pretrain(config, smoke=False):
         and int(generation.get("day_dimension", -1))
         == int(config["data"]["operational_day_dim"]) + int(config["data"]["inventory_dim"])
         and generation.get("gamma_intercept_mode") == mdcev["gamma_intercept_mode"]
-        and np.isclose(
-            float(generation.get("gamma_intercept_anchor", np.nan)), mdcev["gamma_intercept_anchor"]
-        )
+        and np.isclose(float(generation.get("gamma_intercept_anchor", np.nan)), mdcev["gamma_intercept_anchor"])
         and np.isclose(float(generation.get("gumbel_scale", np.nan)), mdcev["gumbel_scale"])
         and generation.get("gumbel_scale_mode") == mdcev["gumbel_scale_mode"]
         and generation.get("day_shock_scale_mode") == mdcev["day_shock_scale_mode"]
@@ -474,7 +492,7 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         cell_seeds = _seeds_for(cell, config)
         for seed in cell_seeds:
             prediction, training, artifact = _fit_cell(cell, config, data, seed, smoke)
-            if prediction.shape != (len(data.daily_split("eval")),):
+            if prediction.shape != (len(data.daily_split("test")),):
                 raise ValueError("A method returned misaligned predictions")
             values.append(prediction)
             cell_dir = output / "fits" / cell["label"] / str(seed)
@@ -487,7 +505,7 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         predictions[cell["label"]] = payload
         cache[key] = payload
     arrays = {name: value["values"] for name, value in predictions.items()}
-    daily = data.daily_split("eval").reset_index(drop=True)
+    daily = data.daily_split("test").reset_index(drop=True)
     quantile_columns = {"decision_day": daily.decision_day}
     for method, payload in predictions.items():
         for index, seed in enumerate(payload["seeds"]):
@@ -598,7 +616,7 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         "config_hash": config.get("_meta", {}).get("config_hash"),
         "data_identity": data.identity,
         "evaluation_period": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
-        "training_protocol": "fixed_steps_no_validation",
+        "training_protocol": config["data"]["training_protocol"],
         "metrics": ["MeanCost", f"Coverage_{tau:g}", f"SL_{target:g}", "Pinball", "P_vs_SAA"],
         "forbidden_metrics": ["P_Oracle"],
         "primary_reference": reference,
@@ -633,7 +651,7 @@ def run_iid_baselines(config, smoke=False):
         raise ValueError(f"Incomplete or incompatible IID-baseline output exists: {output}")
     output.mkdir(parents=True)
 
-    daily = data.daily_split("eval").sort_values("decision_day", kind="stable").reset_index(drop=True)
+    daily = data.daily_split("test").sort_values("decision_day", kind="stable").reset_index(drop=True)
     tau, target = _single_tau_target(config)
     train_demand = data.daily_split("train").D.to_numpy(float)
     saa_value = higher_quantile(train_demand, tau)
@@ -653,9 +671,9 @@ def run_iid_baselines(config, smoke=False):
         seed=int(mech["seed"]),
     )[:, 0]
     predictions = {"MDCEV-PTO": mdcev, "SAA": saa}
-    pd.DataFrame(
-        {"decision_day": daily.decision_day, "MDCEV-PTO": mdcev, "SAA": saa}
-    ).to_csv(output / "daily_quantiles.csv", index=False)
+    pd.DataFrame({"decision_day": daily.decision_day, "MDCEV-PTO": mdcev, "SAA": saa}).to_csv(
+        output / "daily_quantiles.csv", index=False
+    )
 
     rows = []
     for method, values in predictions.items():
