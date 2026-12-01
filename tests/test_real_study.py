@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -217,7 +218,7 @@ def test_lightweight_iid_baselines_report_both_service_rates(monkeypatch, tmp_pa
             "seed": 3,
         },
         "evaluation": {
-            "bootstrap": {"replicates": 20, "block_days": 2},
+            "bootstrap": {"replicates": 20, "block_days": 2, "robustness_block_days": 3},
         },
         "output": {"root": str(tmp_path / "output")},
     }
@@ -226,3 +227,7 @@ def test_lightweight_iid_baselines_report_both_service_rates(monkeypatch, tmp_pa
     assert summary["method"].tolist() == ["MDCEV-PTO", "SAA"]
     assert {"Coverage_0.9", "SL_280"} <= set(summary.columns)
     assert (output / "paired_block_bootstrap_7d.csv").is_file()
+    assert (output / "paired_block_bootstrap_14d.csv").is_file()
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert "paired_block_bootstrap_7d.csv" in manifest["artifacts"]
+    assert "paired_block_bootstrap_14d.csv" in manifest["artifacts"]

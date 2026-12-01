@@ -701,19 +701,26 @@ def run_iid_baselines(config, smoke=False):
     pd.DataFrame(rows).to_csv(output / "summary.csv", index=False)
 
     bootstrap = config["evaluation"]["bootstrap"]
-    inference = paired_moving_block_bootstrap(
-        predictions,
-        "SAA",
-        daily.D.to_numpy(float),
-        daily.It.to_numpy(float),
-        train_demand,
-        tau,
-        target,
+    bootstrap_kwargs = dict(
+        predictions=predictions,
+        reference="SAA",
+        demand=daily.D.to_numpy(float),
+        inventory=daily.It.to_numpy(float),
+        training_demand=train_demand,
+        tau=tau,
+        target=target,
         replicates=100 if smoke else int(bootstrap["replicates"]),
-        block_days=int(bootstrap["block_days"]),
-        seed=int(config["seed"]),
     )
-    pd.DataFrame(inference).to_csv(output / "paired_block_bootstrap_7d.csv", index=False)
+    for block_days, suffix, block_seed in (
+        (int(bootstrap["block_days"]), "7d", int(config["seed"])),
+        (int(bootstrap["robustness_block_days"]), "14d", int(config["seed"]) + 1),
+    ):
+        inference = paired_moving_block_bootstrap(
+            **bootstrap_kwargs,
+            block_days=block_days,
+            seed=block_seed,
+        )
+        pd.DataFrame(inference).to_csv(output / f"paired_block_bootstrap_{suffix}.csv", index=False)
 
     save_json(
         output / "manifest.json",
