@@ -28,7 +28,7 @@ TRAIN_END_DAY = pd.Timestamp("2019-12-28")
 CUTOFF_DAY = pd.Timestamp("2020-01-01")
 MAX_ORDER_AGE_DAYS = 3
 VISIBLE_DELTAS = (1, 2, 3)
-MAX_BLOOD_AMOUNT = 20.0
+MAX_REQUEST_AMOUNT = 20.0
 MILLILITRE_TO_UNIT = 200.0
 
 
@@ -56,12 +56,12 @@ def _request_amount(series: pd.Series) -> pd.Series:
     """Put request quantities in U, cap at 20 U, and map structural blanks to zero."""
     amount = _amount(series)
     amount = amount.where(amount.lt(100.0), amount / MILLILITRE_TO_UNIT)
-    return amount.clip(upper=MAX_BLOOD_AMOUNT).fillna(0.0)
+    return amount.clip(upper=MAX_REQUEST_AMOUNT).fillna(0.0)
 
 
 def _issued_amount(series: pd.Series) -> pd.Series:
-    """Retain missing issue quantities but cap observed quantities at 20 U."""
-    return _amount(series).clip(upper=MAX_BLOOD_AMOUNT)
+    """Retain every valid observed issue quantity in its original U scale."""
+    return _amount(series)
 
 
 def _flag(series: pd.Series) -> pd.Series:
@@ -143,6 +143,7 @@ def normalize_requests(raw: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     )
     req["undated_issue_event"] = req["has_issue_event"] & req["issue_time"].isna()
     req["undated_cancellation"] = _flag(_source(req, "撤消标志", "撤销标志")) & req["cancel_time"].isna()
+    maximum_observed_issue = req["issue_amount"].max()
     stats = {
         "input_request_records": int(len(raw)),
         "product_scope_request_records": int(len(req)),
@@ -155,6 +156,10 @@ def normalize_requests(raw: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "undated_cancellation_records": int(req["undated_cancellation"].sum()),
         "invalid_issue_amount_event_records": int((req["has_issue_event"] & req["issue_amount"].isna()).sum()),
         "issue_precedes_application_records": int(req["issue_time"].lt(req["application_time"]).sum()),
+        "observed_issue_amount_above_20_records": int(req["issue_amount"].gt(20.0).sum()),
+        "maximum_observed_issue_amount": (
+            float(maximum_observed_issue) if pd.notna(maximum_observed_issue) else None
+        ),
     }
     return req, stats
 
@@ -670,9 +675,20 @@ def export_fold(out_dir, name, req, snapshots, daily_base, history, order_keys, 
         raise ValueError("Nonfinite model inputs; source row contents suppressed.")
     if rows.duplicated(["decision_day", "order_key"]).any():
         raise ValueError("Duplicate derived order snapshots.")
+    if all_rows.duplicated(["decision_day", "order_key"]).any():
+        raise ValueError("Duplicate full MDCEV patient-day snapshots.")
     observed = daily.demand_observed
     if not np.allclose(daily.loc[observed, "D"], daily.loc[observed, ["D_existing", "D_new"]].sum(axis=1)):
         raise ValueError("Daily demand source decomposition failed.")
+    mdcev_daily_demand = all_rows.groupby("decision_day", sort=False)["real_demand"].sum(min_count=1)
+    reconstructed = daily.loc[observed, "decision_day"].map(mdcev_daily_demand).fillna(0.0)
+    if not np.allclose(
+        daily.loc[observed, "D"].to_numpy(dtype=float),
+        reconstructed.to_numpy(dtype=float),
+        rtol=0.0,
+        atol=1e-10,
+    ):
+        raise ValueError("Full MDCEV patient-day quantities do not reconstruct daily demand exactly.")
     return finish_export(
         out_dir,
         name,
@@ -723,7 +739,8 @@ def finish_export(
         "order_features": feature_state,
         "blood_amount_rule": {
             "request_values_ge_100_divisor": MILLILITRE_TO_UNIT,
-            "request_and_issue_upper_bound": MAX_BLOOD_AMOUNT,
+            "request_upper_bound": MAX_REQUEST_AMOUNT,
+            "issue_upper_bound": None,
         },
         "numeric_scalers": {
             "order": scaler_state(rows, order_num, train_rows),
@@ -783,7 +800,7 @@ def finish_export(
     ]
     schema = {
         "schema_version": "morning_t_v1",
-        "cohort_version": "application_day_delta_0_3_with_visible_A_minus",
+        "cohort_version": "application_day_delta_0_3_with_visible_A_minus_uncapped_issue",
         "date_col": "decision_day",
         "target_day_col": "target_day",
         "target_col": "D",
@@ -837,7 +854,7 @@ def finish_export(
         "notes": {
             "timing": "Each application is expanded from delta=0 through issue/cancellation, capped at delta=3.",
             "information_boundary": "data.csv and the 9 patient summaries contain only A- (delta=1,2,3); delta=0 remains in full MDCEV supervision and daily demand.",
-            "blood_amounts": "Request values >=100 are divided by 200; both request fields and issue quantity are capped at 20 U before all other processing.",
+            "blood_amounts": "Request values >=100 are divided by 200 and request fields are capped at 20 U; valid observed issue quantities remain uncapped in original U.",
             "D": "Daily demand is the exact sum of processed patient issue quantities in the delta=0..3 panel.",
             "inventory": "Opening stock independently reconstructed. Missing departures use expiry as an approximation, not as an observed departure.",
             "privacy": "Only opaque HMAC order keys and coded categories exported. Data remain sensitive and local. No raw identifiers or clinical free text.",

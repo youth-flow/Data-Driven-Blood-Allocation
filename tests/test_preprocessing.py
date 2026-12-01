@@ -156,6 +156,18 @@ def case_for_snapshot(req, snapshots):
 
 
 class MorningRequestContractTests(unittest.TestCase):
+    def test_issue_quantity_is_not_top_coded_at_twenty_units(self):
+        req, stats = normalize_requests(
+            pd.DataFrame([request("large_valid_issue", "2018-01-09", "2018-01-10 12:00", 38.5)])
+        )
+        self.assertEqual(req.iloc[0]["issue_amount"], 38.5)
+        self.assertEqual(stats["observed_issue_amount_above_20_records"], 1)
+        calendar = pd.date_range("2018-01-10", periods=1)
+        snapshots = build_snapshots(req, calendar)
+        self.assertEqual(snapshots.iloc[0]["real_demand"], 38.5)
+        daily, _ = build_demand(snapshots, calendar)
+        self.assertEqual(daily.iloc[0]["D"], 38.5)
+
     def test_normalization_filters_product_only_and_preserves_source(self):
         raw = pd.DataFrame(
             [

@@ -13,7 +13,7 @@ import torch
 
 from .config import load_config
 from .data import FoldData
-from .evaluation import evaluate, holm_adjust, paired_moving_block_bootstrap
+from .evaluation import evaluate, higher_quantile, holm_adjust, paired_moving_block_bootstrap
 from .io import save_json, sha256
 from .training import fit_predict
 
@@ -49,22 +49,35 @@ def _single_tau_target(config):
 
 
 def _mdcev_provenance(config):
-    """Bind every downstream artifact to the fitted, estimated-scale MDCEV."""
-    from axid_synthetic.generator_mech import MECHMDCEVFit
+    """Bind every downstream artifact to the identified linear MDCEV."""
+    from axid_synthetic.linear_mdcev import LinearMDCEVFit
 
     path = _path(config["mech"]["mdcev_artifact"])
     if not path.is_file():
         raise FileNotFoundError("Run bridge --stage fit-mdcev first")
-    fitted = MECHMDCEVFit.load(path)
+    fitted = LinearMDCEVFit.load(path)
     scale = float(fitted.gumbel_scale)
     day_scale = float(fitted.day_shock_scale)
+    anchor = float(config["mech"]["gamma_intercept_anchor"])
+    anchor_quantile = float(config["mech"]["gamma_anchor_quantile"])
     if (
-        config["mech"].get("error_scale") != "estimated_mle"
+        config["mech"].get("gamma_intercept_mode") != "fixed_empirical_anchor"
+        or config["mech"].get("gamma_intercept_source") != "train_positive_allocation_quantile"
+        or not np.isclose(anchor, 4.0, rtol=0.0, atol=1e-12)
+        or not np.isclose(anchor_quantile, 0.9, rtol=0.0, atol=1e-12)
+        or config["mech"].get("error_scale") != "estimated_mle"
         or config["mech"].get("day_shock") != "normal_estimated_mle"
-        or config["mech"].get("inventory_enters_phi") is not True
-        or int(config["mech"].get("phi_day_dim", -1)) != 23
+        or config["mech"].get("outside_good") != "linear"
+        or config["mech"].get("inventory_enters_phi") is not False
+        or int(config["mech"].get("phi_day_dim", -1)) != 22
+        or config["mech"].get("hospital_target_inventory") is not None
+        or config["mech"].get("patient_allocation_cap") is not None
         or int(fitted.selected_rank) != 2
-        or fitted.phi_day_dimension != 23
+        or fitted.phi_day_dimension != 22
+        or getattr(fitted, "inventory_enters_phi", False)
+        or getattr(fitted, "outside_good", "linear") != "linear"
+        or fitted.gamma_intercept_mode != "fixed_empirical_anchor"
+        or not np.isclose(float(fitted.gamma_intercept_anchor), anchor, rtol=0.0, atol=1e-12)
         or fitted.gumbel_scale_mode != "estimated_mle"
         or fitted.day_shock_scale_mode != "normal_estimated_mle"
         or not np.isfinite(scale)
@@ -72,13 +85,21 @@ def _mdcev_provenance(config):
         or not np.isfinite(day_scale)
         or day_scale <= 0
     ):
-        raise ValueError("The study requires jointly estimated positive patient and day disturbance scales")
+        raise ValueError("The study requires the empirical gamma anchor and positive estimated disturbance scales")
     return {
         "mdcev_artifact": str(path),
         "mdcev_artifact_sha256": sha256(path),
         "mdcev_rank": 2,
         "phi_day_dimension": fitted.phi_day_dimension,
-        "inventory_enters_phi": True,
+        "inventory_enters_phi": False,
+        "outside_good": "linear",
+        "hospital_target_inventory": None,
+        "patient_allocation_cap": None,
+        "gamma_intercept_mode": config["mech"]["gamma_intercept_mode"],
+        "gamma_intercept_source": config["mech"]["gamma_intercept_source"],
+        "gamma_intercept_anchor": anchor,
+        "gamma_anchor_quantile": anchor_quantile,
+        "gamma_anchor_source": config["mech"]["gamma_intercept_source"],
         "error_scale": "estimated_mle",
         "gumbel_scale_mode": fitted.gumbel_scale_mode,
         "gumbel_scale": scale,
@@ -86,6 +107,7 @@ def _mdcev_provenance(config):
         "day_shock_scale": day_scale,
         "day_shock_variance": day_scale**2,
         "gauss_hermite_nodes": int(config["mech"]["gauss_hermite_nodes"]),
+        "quadrature_check_nodes": int(config["mech"]["quadrature_check_nodes"]),
         "calibration_fingerprint": fitted.calibration_fingerprint,
     }
 
@@ -244,6 +266,12 @@ def _transfer_settings(config, cell):
             and int(provenance.get("optimizer_steps", -1)) == expected_steps
             and provenance.get("checkpoint_sha256") == sha256(checkpoint)
             and provenance.get("mdcev_artifact_sha256") == mdcev["mdcev_artifact_sha256"]
+            and provenance.get("gamma_intercept_mode") == mdcev["gamma_intercept_mode"]
+            and provenance.get("gamma_intercept_source") == mdcev["gamma_intercept_source"]
+            and np.isclose(
+                float(provenance.get("gamma_intercept_anchor", np.nan)), mdcev["gamma_intercept_anchor"]
+            )
+            and np.isclose(float(provenance.get("gamma_anchor_quantile", np.nan)), mdcev["gamma_anchor_quantile"])
             and provenance.get("error_scale") == mdcev["error_scale"]
             and provenance.get("gumbel_scale_mode") == mdcev["gumbel_scale_mode"]
             and np.isclose(float(provenance.get("gumbel_scale", np.nan)), mdcev["gumbel_scale"])
@@ -278,11 +306,17 @@ def run_bridge_pretrain(config, smoke=False):
         and int(generation.get("n_test", -1)) == expected_eval
         and int(generation.get("mdcev_rank", -1)) == 2
         and int(generation.get("phi_day_dim", -1)) == mdcev["phi_day_dimension"]
-        and generation.get("inventory_enters_phi") is True
-        and float(generation.get("G", -1)) == _single_tau_target(config)[1]
+        and generation.get("inventory_enters_phi") is False
+        and generation.get("outside_good") == "linear"
+        and generation.get("hospital_target_inventory") is None
+        and generation.get("patient_allocation_cap") is None
         and int(generation.get("patient_dimension", -1)) == int(config["data"]["patient_dim"])
         and int(generation.get("day_dimension", -1))
         == int(config["data"]["operational_day_dim"]) + int(config["data"]["inventory_dim"])
+        and generation.get("gamma_intercept_mode") == mdcev["gamma_intercept_mode"]
+        and np.isclose(
+            float(generation.get("gamma_intercept_anchor", np.nan)), mdcev["gamma_intercept_anchor"]
+        )
         and np.isclose(float(generation.get("gumbel_scale", np.nan)), mdcev["gumbel_scale"])
         and generation.get("gumbel_scale_mode") == mdcev["gumbel_scale_mode"]
         and generation.get("day_shock_scale_mode") == mdcev["day_shock_scale_mode"]
@@ -578,6 +612,113 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
     return output
 
 
+def run_iid_baselines(config, smoke=False):
+    """Run only MDCEV-PTO and unconditional SAA on the frozen IID test fold.
+
+    This lightweight entry point deliberately skips DAT and every trained
+    comparison model.  It is used immediately after a new structural MLE to
+    verify its held-out operational behavior before launching P1/P2/P3.
+    """
+    if bool(smoke) != _is_smoke_runtime(config):
+        raise ValueError("Smoke IID baselines must use the isolated smoke output namespace")
+    data = FoldData(_path(config["data"]["processed_root"]) / config["data"]["fold"])
+    _validate_real_fold(config, data)
+    output = _path(config["output"]["root"]) / "real" / "iid-mdcev-saa"
+    if output.exists():
+        manifest_path = output / "manifest.json"
+        if manifest_path.is_file():
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if existing.get("complete") and existing.get("config_hash") == config.get("_meta", {}).get("config_hash"):
+                return output
+        raise ValueError(f"Incomplete or incompatible IID-baseline output exists: {output}")
+    output.mkdir(parents=True)
+
+    daily = data.daily_split("eval").sort_values("decision_day", kind="stable").reset_index(drop=True)
+    tau, target = _single_tau_target(config)
+    train_demand = data.daily_split("train").D.to_numpy(float)
+    saa_value = higher_quantile(train_demand, tau)
+    saa = np.full(len(daily), saa_value, dtype=float)
+    mech = config["mech"]
+    provenance = _mdcev_provenance(config)
+    draws = 16 if smoke else int(mech["conditional_draws"])
+    from .mdcev_pto import predict_mdcev_pto
+
+    mdcev = predict_mdcev_pto(
+        data,
+        _path(mech["calibration_artifact"]),
+        _path(mech["mdcev_artifact"]),
+        tau=tau,
+        draws=draws,
+        chunk_paths=int(mech["conditional_chunk_paths"]),
+        seed=int(mech["seed"]),
+    )[:, 0]
+    predictions = {"MDCEV-PTO": mdcev, "SAA": saa}
+    pd.DataFrame(
+        {"decision_day": daily.decision_day, "MDCEV-PTO": mdcev, "SAA": saa}
+    ).to_csv(output / "daily_quantiles.csv", index=False)
+
+    rows = []
+    for method, values in predictions.items():
+        result = evaluate(
+            values[:, None],
+            daily.D.to_numpy(float),
+            daily.It.to_numpy(float),
+            train_demand,
+            [tau],
+            [target],
+        )[0]
+        rows.append(
+            {
+                "method": method,
+                "MeanCost": result["MeanCost"],
+                f"Coverage_{tau:g}": result["coverage"],
+                f"SL_{target:g}": result["SL_G"],
+                "Pinball": result["pinball"],
+                "P_vs_SAA": result["P"],
+                "mean_allocation": result["mean_q"],
+                "zero_allocation_share": result["binding_share"],
+                "test_days": result["days"],
+            }
+        )
+    pd.DataFrame(rows).to_csv(output / "summary.csv", index=False)
+
+    bootstrap = config["evaluation"]["bootstrap"]
+    inference = paired_moving_block_bootstrap(
+        predictions,
+        "SAA",
+        daily.D.to_numpy(float),
+        daily.It.to_numpy(float),
+        train_demand,
+        tau,
+        target,
+        replicates=100 if smoke else int(bootstrap["replicates"]),
+        block_days=int(bootstrap["block_days"]),
+        seed=int(config["seed"]),
+    )
+    pd.DataFrame(inference).to_csv(output / "paired_block_bootstrap_7d.csv", index=False)
+
+    save_json(
+        output / "manifest.json",
+        {
+            "complete": True,
+            "group": "iid-mdcev-saa",
+            "config_hash": config.get("_meta", {}).get("config_hash"),
+            "data_identity": data.identity,
+            "evaluation_period": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
+            "draws": draws,
+            "metrics": ["MeanCost", f"Coverage_{tau:g}", f"SL_{target:g}", "Pinball", "P_vs_SAA"],
+            "saa_training_quantile": saa_value,
+            **provenance,
+            "artifacts": {
+                str(path.relative_to(output)): sha256(path)
+                for path in output.rglob("*")
+                if path.is_file() and path.name != "manifest.json"
+            },
+        },
+    )
+    return output
+
+
 def summarize_real_study(config, run):
     """Return a compact summary for one completed P1/P2/P3 directory."""
     requested = Path(run)
@@ -605,4 +746,10 @@ def summarize_real_study(config, run):
     return result
 
 
-__all__ = ["experiment_plan", "run_bridge_pretrain", "run_real_group", "summarize_real_study"]
+__all__ = [
+    "experiment_plan",
+    "run_bridge_pretrain",
+    "run_iid_baselines",
+    "run_real_group",
+    "summarize_real_study",
+]

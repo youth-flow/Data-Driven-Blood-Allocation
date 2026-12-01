@@ -7,6 +7,12 @@ import torch
 
 import axid_synthetic.generator_mech as generator_mech
 from axid_synthetic.generator_mech import MECHDGP, MECHMDCEVFit
+from axid_synthetic.linear_mdcev import (
+    DEFAULT_QUADRATURE_NODES,
+    LinearOutsideMDCEV,
+    PackedLinearMDCEVData,
+    allocate_linear_mdcev,
+)
 from axid_synthetic.mdcev_ech import (
     GAUSS_HERMITE_NODES,
     OPERATIONAL_DAY_DIM,
@@ -382,6 +388,22 @@ def test_centered_gumbel_draw_respects_scale_and_mean():
         draw_centered_gumbel(np.random.default_rng(1), 1, scale=0.0)
 
 
+def test_batched_linear_allocator_matches_scalar_kkt_with_slack_binding_and_empty_paths():
+    counts = np.array([3, 2, 0, 4])
+    inventory = np.array([20.0, 1.5, 7.0, 0.0])
+    gamma = np.array([0.7, 1.2, 2.0, 0.6, 1.5, 1.0, 0.5, 2.0, 0.8])
+    phi = np.array([0.2, 1.3, 2.1, 8.0, 4.0, 1.1, 3.0, 2.2, 5.0])
+    actual = generator_mech._allocate_linear_batch(gamma, phi, counts, inventory)
+    offsets = np.r_[0, np.cumsum(counts)]
+    expected = [
+        allocate_linear_mdcev(gamma[offsets[j] : offsets[j + 1]], phi[offsets[j] : offsets[j + 1]], inventory[j])
+        for j in range(len(counts))
+    ]
+    np.testing.assert_allclose(actual[0], np.concatenate([item[0] for item in expected]), atol=1e-10)
+    np.testing.assert_allclose(actual[1], [item[1] for item in expected], atol=1e-10)
+    np.testing.assert_allclose(actual[2], [item[2] for item in expected], atol=1e-10)
+
+
 def test_day_shock_draw_respects_normal_scale_and_mean():
     scale = 0.41
     values = draw_day_shock(np.random.default_rng(37), 200_000, scale=scale)
@@ -547,7 +569,7 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
     calibration_path = tmp_path / "calibration.json"
     calibration.save(calibration_path)
     restored = MECHCalibration.load(calibration_path)
-    model = BoundedMDCEV(rank=0)
+    model = LinearOutsideMDCEV(rank=0)
     model.set_gumbel_scale(0.37)
     model.set_day_shock_scale(0.42)
     fit = MECHMDCEVFit(
@@ -556,14 +578,13 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
         [],
         restored.fingerprint(),
         gumbel_scale=0.37,
-        gumbel_scale_mode="estimated_mle",
         day_shock_scale=0.42,
-        day_shock_scale_mode="normal_estimated_mle",
+        gumbel_scale_mode="estimated_mle",
     )
     fit_path = tmp_path / "mdcev_fit.npz"
     fit.save(fit_path)
     fit = MECHMDCEVFit.load(fit_path)
-    assert fit.phi_day_dimension == 23
+    assert fit.phi_day_dimension == 22
     np.testing.assert_allclose(fit.gumbel_scale, 0.37, rtol=1e-12)
     assert fit.gumbel_scale_mode == "estimated_mle"
     np.testing.assert_allclose(fit.day_shock_scale, 0.42, rtol=1e-12)
@@ -595,7 +616,7 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
         np.testing.assert_array_equal(a.existing_patients, b.existing_patients)
         np.testing.assert_array_equal(a.allocations, b.allocations)
         assert abs(a.remainder + a.demand - a.inventory) < 1e-8
-        assert np.all((a.allocations >= 0) & (a.allocations <= 20))
+        assert np.all(a.allocations >= 0)
         np.testing.assert_allclose(a.summary, visible_summaries(a.existing_patients))
         assert a.all_patients.shape[1] == 17 and a.day_operational.shape == (22,)
     conditional = dgp.simulate_conditional_demand(
@@ -630,31 +651,77 @@ def test_calibration_roundtrip_and_compact_generation_are_reproducible(tmp_path,
     np.testing.assert_allclose(manifest["day_shock_scale"], 0.42, rtol=1e-12)
     np.testing.assert_allclose(manifest["day_shock_variance"], 0.42**2, rtol=1e-12)
     assert manifest["day_shock_scale_mode"] == "normal_estimated_mle"
-    assert manifest["gauss_hermite_nodes"] == GAUSS_HERMITE_NODES == 301
-    assert manifest["phi_day_dim"] == 23
-    assert manifest["inventory_enters_phi"] is True
+    assert manifest["gauss_hermite_nodes"] == DEFAULT_QUADRATURE_NODES == 61
+    assert manifest["phi_day_dim"] == 22
+    assert manifest["outside_good"] == "linear"
+    assert manifest["inventory_enters_phi"] is False
+    assert manifest["hospital_target_inventory"] is None
+    assert manifest["patient_allocation_cap"] is None
+    assert manifest["gamma_intercept_mode"] == "estimated_mle"
+    assert manifest["gamma_intercept_anchor"] is None
+    assert manifest["blood_center_decision_target"]["symbol"] == "G"
+    assert manifest["blood_center_decision_target"]["part_of_hospital_allocation"] is False
     assert captured_scales and set(np.round(captured_scales, 12)) == {0.37}
     assert captured_day_scales and set(np.round(captured_day_scales, 12)) == {0.42}
     schema = json.loads((output / "data_feature_schema.json").read_text(encoding="utf-8"))
     assert schema["demand_grid_step"] is None
+    assert schema["patient_dose_cap"] is None
+
+
+def test_fit_wrapper_preserves_warm_start_gumbel_identification_mode(monkeypatch):
+    calibration = _toy_calibration()
+    model = LinearOutsideMDCEV(rank=2)
+    model.set_gumbel_scale(0.61)
+    model.set_day_shock_scale(0.27)
+    warm_artifact = MECHMDCEVFit(
+        selected_rank=2,
+        state={name: value.detach().numpy() for name, value in model.state_dict().items()},
+        diagnostics=[],
+        calibration_fingerprint=calibration.fingerprint(),
+        gumbel_scale=0.61,
+        day_shock_scale=0.27,
+        gumbel_scale_mode="estimated_mle",
+    )
+    packed = PackedLinearMDCEVData.from_arrays(
+        np.zeros((1, 17)),
+        np.zeros((1, 22)),
+        [0.0],
+        [10.0],
+        [0, 1],
+    )
+    captured = {}
+
+    def capture_fit(data, *, rank, warm_start, **options):
+        captured["data"] = data
+        captured["rank"] = rank
+        captured["warm_start"] = warm_start
+        return warm_start
+
+    monkeypatch.setattr(generator_mech, "packed_mdcev_training_data", lambda *_: packed)
+    monkeypatch.setattr(generator_mech, "fit_linear_mdcev_rank", capture_fit)
+    fitted = generator_mech.fit_mdcev_from_processed(
+        "unused",
+        calibration,
+        warm_start_fit=warm_artifact,
+    )
+    assert captured["data"] is packed and captured["rank"] == 2
+    assert captured["warm_start"].gumbel_scale_mode == "estimated_mle"
+    assert fitted.gumbel_scale_mode == "estimated_mle"
 
 
 def test_one_shared_day_shock_is_repeated_within_each_conditional_path(monkeypatch):
     calibration = _toy_calibration()
-    model = BoundedMDCEV(rank=0)
+    model = LinearOutsideMDCEV(rank=0)
     model.set_gumbel_scale(0.37)
     model.set_day_shock_scale(0.40)
-    with torch.no_grad():
-        model.phi_day[-1] = 1.0
     fit = MECHMDCEVFit(
         0,
         {k: v.detach().numpy() for k, v in model.state_dict().items()},
         [],
         calibration.fingerprint(),
         gumbel_scale=0.37,
-        gumbel_scale_mode="estimated_mle",
         day_shock_scale=0.40,
-        day_shock_scale_mode="normal_estimated_mle",
+        gumbel_scale_mode="estimated_mle",
     )
     dgp = MECHDGP(calibration, fit)
     requested_day_shocks = []
@@ -672,7 +739,7 @@ def test_one_shared_day_shock_is_repeated_within_each_conditional_path(monkeypat
     dgp.sample(3, seed=11, chunk_days=3)
     assert requested_day_shocks == [(3, 0.40)]
 
-    original_allocate = generator_mech._allocate_bounded_batch
+    original_allocate = generator_mech._allocate_linear_batch
     captured = []
 
     def capture_allocation(gamma, phi, counts, inventory, **kwargs):
@@ -680,7 +747,7 @@ def test_one_shared_day_shock_is_repeated_within_each_conditional_path(monkeypat
         return original_allocate(gamma, phi, counts, inventory, **kwargs)
 
     requested_day_shocks.clear()
-    monkeypatch.setattr(generator_mech, "_allocate_bounded_batch", capture_allocation)
+    monkeypatch.setattr(generator_mech, "_allocate_linear_batch", capture_allocation)
     existing = np.zeros((3, len(PATIENT_FEATURES)), dtype=float)
     dgp.simulate_conditional_demand(existing, np.zeros(22), 300.0, draws=4, seed=19, chunk_paths=4)
     assert requested_day_shocks == [(4, 0.40)]
@@ -701,10 +768,10 @@ def test_one_shared_day_shock_is_repeated_within_each_conditional_path(monkeypat
     phi_high_inventory, counts_high_inventory, raw_high_inventory = captured[1]
     np.testing.assert_array_equal(counts_high_inventory, counts)
     np.testing.assert_array_equal(raw_high_inventory, np.full(4, 315.0))
-    np.testing.assert_allclose(phi_high_inventory, np.e * phi, rtol=1e-12)
+    np.testing.assert_allclose(phi_high_inventory, phi, rtol=1e-12)
 
 
-def test_fixed_unit_legacy_mdcev_fit_without_scale_coordinate_still_loads(tmp_path):
+def test_bounded_legacy_mdcev_artifact_is_rejected_by_current_loader(tmp_path):
     calibration = _toy_calibration()
     model = BoundedMDCEV(day_dim=22, rank=0)
     state = {
@@ -712,13 +779,8 @@ def test_fixed_unit_legacy_mdcev_fit_without_scale_coordinate_still_loads(tmp_pa
         for k, v in model.state_dict().items()
         if k not in {"gumbel_scale_logit", "day_shock_scale_logit"}
     }
-    legacy = MECHMDCEVFit(0, state, [], calibration.fingerprint())
+    legacy = generator_mech.LegacyBoundedMDCEVFit(0, state, [], calibration.fingerprint())
     path = tmp_path / "legacy_fit.npz"
     legacy.save(path)
-    restored = MECHMDCEVFit.load(path)
-    assert restored.phi_day_dimension == 22
-    assert restored.gumbel_scale == 1.0
-    assert restored.gumbel_scale_mode == "fixed_unit"
-    assert restored.day_shock_scale == 0.0
-    assert restored.day_shock_scale_mode == "fixed_zero"
-    np.testing.assert_allclose(float(restored.build_model().gumbel_scale.detach()), 1.0, rtol=1e-12)
+    with pytest.raises(ValueError, match="Incompatible linear MDCEV metadata"):
+        MECHMDCEVFit.load(path)

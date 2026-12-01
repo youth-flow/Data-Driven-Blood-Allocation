@@ -6,9 +6,9 @@ S4/v10 生成器、配置和执行脚本已从本分支移除。
 ## 数据与决策契约
 
 - 训练期：2013-01-18 至 2019-12-28；2019-12-29 至 2019-12-31 为隔离期。
-- 测试期：固定为 `final2020` 的 2020-01-01 至 2020-11-30，测试数据不参与拟合、模型选择或阈值设定。
+- 测试期：固定为 `final2020` 的 2020-01-01 至 2020-11-30；正式程序不读取测试结果拟合参数或计算经验锚点。
 - 患者画像 17 维；日级运营特征 22 维；库存 1 维。
-- 分位数水平 `tau=0.9`，共同目标库存 `G=280`。
+- 分位数水平 `tau=0.9`；血液中心补货目标为 `G=280`。医院发血模型没有 `G`。
 - 真实数据训练采用固定步数，不划分验证集，不按 2020 表现早停或调参。
 
 ## 唯一入口
@@ -28,6 +28,7 @@ python scripts/run_new_study.py bridge --stage pretrain
 python scripts/run_new_study.py real --group comparison
 python scripts/run_new_study.py real --group ablation
 python scripts/run_new_study.py real --group information
+python scripts/run_new_study.py real --group iid-mdcev-saa
 python scripts/run_new_study.py real --group all
 
 python scripts/run_new_study.py summarize --run <run-id-or-path>
@@ -49,17 +50,24 @@ python scripts/run_new_study.py summarize --run <run-id-or-path>
 MECH-DGP 只承担合成预训练数据的生成，不作为合成性能试验。
 
 1. `calibrate`：用真实训练期校准患者层、日级层和相关结构。
-2. `fit-mdcev`：固定 MDCEV `rank=2`、`kappa=1`，并与结构系数联合边际极大似然估计
-   患者Gumbel尺度 `sigma` 与共享日级Normal冲击尺度 `tau`；M1 的 `log(gamma)` 仅使用
-   患者特征，`log(phi)` 使用患者特征、23维日级状态及 rank-2 交互；日级积分固定为301节点
-   Gauss-Hermite quadrature。
-3. `generate`：一次生成 262,144 个预训练日和 4,096 个独立诊断日，五种结构共同复用。
-4. `pretrain`：DAT、No-SA、No-State-Patient、Mean-Pool、Sum-Pool 各自固定 4,096 个优化步，
+2. `fit-mdcev`：医院层采用线性 outside good，约束为 `R+sum(Y_i)=I`、`R>=0`、`Y_i>=0`；
+   不含医院目标库存，不设患者发血量上限。`log(gamma)` 只使用 17 维患者特征；`log(phi)`
+   使用患者特征、22 维日级运营特征及 rank-2 交互，期初库存不进入 `phi`，只作为资源约束。
+   结构零点保留精确角点概率，正发血量按经验 0.5 U 袋装网格使用分组区间似然。
+3. 参数估计分两阶段：先用训练期正发血量计算
+   `Q0.9(Y_i | Y_i>0)=4 U`，令基准患者的 `gamma` 截距为 `log(4)`；再条件于该经验量纲锚点，
+   以约束边际 MLE 估计 `gamma` 斜率、`phi` 主效应、rank-2 交互、患者 Gumbel 尺度 `sigma`
+   与共享日级 Normal 冲击尺度 `tau`。日级随机效应使用 61 节点 Gauss-Hermite 积分，并以
+   101 节点复核。
+   当前正式估计为 `sigma=0.31017`、`tau=0.08540`、`LL=-100864.0422`，平均负对数似然梯度
+   无穷范数为 `9.59e-6`。
+4. `generate`：一次生成 262,144 个预训练日和 4,096 个独立诊断日，五种结构共同复用。
+5. `pretrain`：DAT、No-SA、No-State-Patient、Mean-Pool、Sum-Pool 各自固定 4,096 个优化步，
    保存五个结构匹配的 DAT 基座检查点。
 
 MDCEV-PTO 的条件蒙特卡洛固定为 2,048 条路径，每块 256 条；每条路径抽取一个所有患者共享的
-日级冲击，再独立抽取患者扰动。这两个路径数是算法预算，不参与调参。MDCEV参数文件、合成数据、
-DAT预训练检查点与真实实验记录均保存 `sigma`、`tau` 和MDCEV参数文件散列，旧产物不能复用。
+日级冲击，再独立抽取患者扰动。这两个路径数是算法预算，不参与调参。MDCEV 参数文件、合成数据、
+DAT 预训练检查点与真实实验记录均保存经验锚点、`sigma`、`tau` 和参数文件散列，旧产物不能复用。
 真实数据的主迁移方法为 LoRA；全参数微调和仅合成训练只作为 P2 消融。
 
 DAT 固定为宽度 64、4 头、1 层患者 self-attention 和 1 层状态-患者 cross-attention；患者编码器为
@@ -79,6 +87,17 @@ cosine 衰减至 `1e-4`；4,096 步使每个结构恰好看到 524,288 个日场
 
 其中 `DAT` 专指“MECH-DGP 合成预训练 + 真实数据 LoRA 微调”的完整主方法；`MDCEV-PTO`
 专指“rank-2 MDCEV 参数估计 + 条件模拟 + 分位数决策”的结构化 predict-then-optimize 方法。
+
+当前冻结实现的 2020 IID 基线为：
+
+| 方法 | MeanCost | Coverage_0.9 | SL_280 | P_vs_SAA |
+|---|---:|---:|---:|---:|
+| MDCEV-PTO | 2.576 | 0.887 | 0.904 | -0.056 |
+| SAA | 2.440 | 0.857 | 0.890 | 0 |
+
+MDCEV-PTO 相对 SAA 的成本差为 0.136，7 日配对移动块 Bootstrap 的 95% 区间为
+`[-0.257, 0.493]`，不显著。该结果形成于模型规范迭代期间，属于探索性时间外评价；不得表述为
+未触碰测试集上的确认性优越性证据。
 
 ### P2：消融实验
 

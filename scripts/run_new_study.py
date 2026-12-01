@@ -6,9 +6,12 @@ import argparse
 from copy import deepcopy
 import importlib
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any, Mapping
+
+import numpy as np
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,13 +84,19 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
             scope="synthetic_pretraining_bridge",
             stage=args.stage,
             mdcev_rank=int(config["mech"]["rank"]),
+            gamma_intercept_mode=config["mech"]["gamma_intercept_mode"],
+            gamma_intercept_source=config["mech"]["gamma_intercept_source"],
+            gamma_intercept_anchor=float(config["mech"]["gamma_intercept_anchor"]),
+            gamma_anchor_quantile=float(config["mech"]["gamma_anchor_quantile"]),
             mdcev_error_scale=config["mech"]["error_scale"],
             mdcev_day_shock=config["mech"]["day_shock"],
+            mdcev_outside_good=config["mech"]["outside_good"],
+            quadrature=config["mech"]["quadrature"],
             gauss_hermite_nodes=int(config["mech"]["gauss_hermite_nodes"]),
+            quadrature_check_nodes=int(config["mech"]["quadrature_check_nodes"]),
             phi_day_dim=int(config["mech"]["phi_day_dim"]),
             inventory_enters_phi=bool(config["mech"]["inventory_enters_phi"]),
             calibration=config["mech"]["calibration_artifact"],
-            warm_start=config["mech"]["warm_start_artifact"],
             mdcev=config["mech"]["mdcev_artifact"],
             synthetic_root=config["mech"]["synthetic_root"],
             pretrained_checkpoints=config["dat"]["pretrained_checkpoints"],
@@ -95,10 +104,15 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
         )
     elif args.command == "real":
         selected = list(REAL_GROUPS) if args.group == "all" else [args.group]
+        protocols = (
+            ["IID-MDCEV-SAA"]
+            if args.group == "iid-mdcev-saa"
+            else [next(key for key, value in GROUP_IDS.items() if value == group) for group in selected]
+        )
         common.update(
             scope="heldout_2020_real_data",
             group=args.group,
-            protocols=[next(key for key, value in GROUP_IDS.items() if value == group) for group in selected],
+            protocols=protocols,
             smoke=bool(args.smoke),
         )
     elif args.command == "summarize":
@@ -173,7 +187,11 @@ def _bridge_calibrate(config: Mapping[str, Any]) -> Any:
 
 
 def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
-    from axid_synthetic.generator_mech import MECHMDCEVFit, fit_mdcev_from_processed
+    from axid_synthetic.linear_mdcev import (
+        LinearMDCEVFit,
+        fit_linear_mdcev_rank,
+        packed_linear_mdcev_training_data,
+    )
     from axid_synthetic.mech_calibration import MECHCalibration
 
     source = Path(config["mech"]["calibration_artifact"])
@@ -181,47 +199,74 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
     if output.exists():
         raise FileExistsError(f"MDCEV artifact already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    warm_path = Path(config["mech"]["warm_start_artifact"])
-    warm_start = None if smoke else MECHMDCEVFit.load(warm_path)
+    calibration = MECHCalibration.load(source)
+    data = packed_linear_mdcev_training_data(_processed_fold(config), calibration)
     fit = config["mech"]["fit"]
-    fitted = fit_mdcev_from_processed(
-        _processed_fold(config),
-        MECHCalibration.load(source),
-        ranks=[2],
-        warm_start_fit=warm_start,
-        warm_start_feature_steps=0 if smoke else int(fit.get("warm_start_feature_steps", 0)),
-        warm_start_feature_learning_rate=float(fit.get("warm_start_feature_learning_rate", 0.02)),
+    anchor_quantile = float(config["mech"]["gamma_anchor_quantile"])
+    configured_anchor = float(config["mech"]["gamma_intercept_anchor"])
+    positive_allocations = data.y.detach().cpu().numpy()
+    positive_allocations = positive_allocations[positive_allocations > 0]
+    if not len(positive_allocations):
+        raise RuntimeError("The training panel has no positive allocations for the gamma anchor")
+    empirical_anchor = float(np.quantile(positive_allocations, anchor_quantile, method="higher"))
+    if not np.isclose(empirical_anchor, configured_anchor, rtol=0.0, atol=1e-12):
+        raise RuntimeError(
+            f"Training positive-allocation Q{anchor_quantile:g}={empirical_anchor:g} "
+            f"does not match the frozen gamma anchor {configured_anchor:g}"
+        )
+    rank_fit = fit_linear_mdcev_rank(
+        data,
+        rank=2,
         starts=1 if smoke else int(fit["starts"]),
         adam_steps=2 if smoke else int(fit["adam_steps"]),
         adam_learning_rate=float(fit["learning_rate"]),
         lbfgs_steps=1 if smoke else int(fit["lbfgs_steps"]),
-        lbfgs_rounds=1 if smoke else int(fit.get("lbfgs_rounds", 2)),
         seed=int(config["mech"]["seed"]),
-        device="cpu",
         gradient_tolerance=float(fit["gradient_tolerance"]),
-        require_convergence=not smoke,
+        quadrature_nodes=int(config["mech"]["gauss_hermite_nodes"]),
+        validation_nodes=int(config["mech"]["quadrature_check_nodes"]),
+        fixed_gamma_intercept=math.log(configured_anchor),
+        estimate_gumbel_scale=True,
+        device="cpu",
     )
+    if not smoke:
+        rank_fit = fit_linear_mdcev_rank(
+            data,
+            rank=2,
+            warm_start=rank_fit,
+            starts=1,
+            adam_steps=0,
+            adam_learning_rate=float(fit["learning_rate"]),
+            lbfgs_steps=int(fit["refine_lbfgs_steps"]),
+            seed=int(config["mech"]["seed"]),
+            gradient_tolerance=float(fit["gradient_tolerance"]),
+            quadrature_nodes=int(config["mech"]["gauss_hermite_nodes"]),
+            validation_nodes=int(config["mech"]["quadrature_check_nodes"]),
+            fixed_gamma_intercept=math.log(configured_anchor),
+            estimate_gumbel_scale=True,
+            device="cpu",
+        )
+    fitted = LinearMDCEVFit.from_rank_fit(rank_fit, calibration.fingerprint())
     if int(fitted.selected_rank) != 2:
         raise RuntimeError("The MDCEV fit did not preserve frozen rank=2")
-    if fitted.phi_day_dimension != 23 or not bool(config["mech"]["inventory_enters_phi"]):
-        raise RuntimeError("The MDCEV fit did not include standardized inventory in phi")
+    if fitted.phi_day_dimension != 22 or bool(fitted.inventory_enters_phi):
+        raise RuntimeError("The MDCEV fit must exclude inventory from the 22-dimensional phi state")
     if (
-        config["mech"]["error_scale"] != "estimated_mle"
+        fitted.outside_good != "linear"
+        or config["mech"]["gamma_intercept_mode"] != "fixed_empirical_anchor"
+        or config["mech"]["gamma_intercept_source"] != "train_positive_allocation_quantile"
+        or fitted.gamma_intercept_mode != "fixed_empirical_anchor"
+        or not np.isclose(float(fitted.gamma_intercept_anchor), configured_anchor, rtol=0.0, atol=1e-12)
+        or config["mech"]["error_scale"] != "estimated_mle"
         or fitted.gumbel_scale_mode != "estimated_mle"
         or not float(fitted.gumbel_scale) > 0
         or config["mech"]["day_shock"] != "normal_estimated_mle"
         or fitted.day_shock_scale_mode != "normal_estimated_mle"
         or not float(fitted.day_shock_scale) > 0
     ):
-        raise RuntimeError("The MDCEV fit did not jointly estimate positive patient and day disturbance scales")
-    selected_diagnostic = next(row for row in fitted.diagnostics if int(row["rank"]) == fitted.selected_rank)
-    if selected_diagnostic.get("gumbel_scale_near_boundary", False):
-        raise RuntimeError("The MDCEV Gumbel scale is near its estimation boundary; widen the bounds and refit")
-    if selected_diagnostic.get("day_shock_scale_near_upper_boundary", False):
-        raise RuntimeError("The MDCEV day-shock scale is near its estimation boundary; widen the bounds and refit")
-    if warm_start is not None:
-        selected_diagnostic["warm_start_artifact"] = str(warm_path)
-        selected_diagnostic["warm_start_artifact_sha256"] = sha256(warm_path)
+        raise RuntimeError("The MDCEV fit did not preserve the empirical gamma anchor and estimated disturbance scales")
+    if not smoke and not bool(rank_fit.converged):
+        raise RuntimeError(f"Linear MDCEV MLE did not converge; gradient_inf={rank_fit.gradient_inf:g}")
     fitted.save(output)
     return {
         "stage": "fit-mdcev",
@@ -229,8 +274,16 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
         "artifact_sha256": sha256(output),
         "selected_rank": 2,
         "phi_day_dimension": fitted.phi_day_dimension,
-        "inventory_enters_phi": True,
-        "warm_start_artifact_sha256": None if warm_start is None else sha256(warm_path),
+        "inventory_enters_phi": False,
+        "outside_good": "linear",
+        "hospital_target_inventory": None,
+        "patient_allocation_cap": None,
+        "gamma_intercept_mode": config["mech"]["gamma_intercept_mode"],
+        "gamma_intercept_source": config["mech"]["gamma_intercept_source"],
+        "gamma_intercept_anchor": configured_anchor,
+        "gamma_anchor_quantile": anchor_quantile,
+        "gamma_anchor_source": config["mech"]["gamma_intercept_source"],
+        "gamma_anchor_recomputed": empirical_anchor,
         "error_scale": "estimated_mle",
         "gumbel_scale_mode": fitted.gumbel_scale_mode,
         "gumbel_scale": float(fitted.gumbel_scale),
@@ -238,13 +291,15 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
         "day_shock_scale": float(fitted.day_shock_scale),
         "day_shock_variance": float(fitted.day_shock_scale) ** 2,
         "gauss_hermite_nodes": int(config["mech"]["gauss_hermite_nodes"]),
+        "quadrature_check_nodes": int(config["mech"]["quadrature_check_nodes"]),
         "calibration_fingerprint": fitted.calibration_fingerprint,
         "fits": fitted.diagnostics,
     }
 
 
 def _bridge_generate(config: Mapping[str, Any], smoke: bool) -> Any:
-    from axid_synthetic.generator_mech import MECHDGP, MECHMDCEVFit
+    from axid_synthetic.generator_mech import MECHDGP
+    from axid_synthetic.linear_mdcev import LinearMDCEVFit
     from axid_synthetic.mech_calibration import MECHCalibration
 
     output = Path(config["mech"]["synthetic_root"])
@@ -255,7 +310,7 @@ def _bridge_generate(config: Mapping[str, Any], smoke: bool) -> Any:
     n_test = 8 if smoke else int(config["mech"]["synthetic_diagnostic_days"])
     generated = MECHDGP(
         MECHCalibration.load(config["mech"]["calibration_artifact"]),
-        MECHMDCEVFit.load(config["mech"]["mdcev_artifact"]),
+        LinearMDCEVFit.load(config["mech"]["mdcev_artifact"]),
     ).generate_compact(
         output,
         n_train=n_train,
@@ -293,6 +348,8 @@ def dispatch(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
     if args.command == "bridge":
         return _run_bridge(config, args)
     if args.command == "real":
+        if args.group == "iid-mdcev-saa":
+            return _real_study_function("run_iid_baselines")(config, smoke=args.smoke)
         return _real_study_function("run_real_group")(config, args.group, smoke=args.smoke)
     if args.command == "summarize":
         return _real_study_function("summarize_real_study")(config, run=args.run)
@@ -314,7 +371,7 @@ def _parser() -> argparse.ArgumentParser:
     bridge.add_argument("--smoke", action="store_true")
 
     real = commands.add_parser("real", help="Run held-out 2020 P1/P2/P3 experiments")
-    real.add_argument("--group", choices=(*REAL_GROUPS, "all"), required=True)
+    real.add_argument("--group", choices=(*REAL_GROUPS, "all", "iid-mdcev-saa"), required=True)
     real.add_argument("--smoke", action="store_true")
 
     summarize = commands.add_parser("summarize", help="Summarize one real-data run")

@@ -12,6 +12,7 @@ from copy import deepcopy
 from datetime import date
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -181,16 +182,13 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     decision = _mapping(config["decision"], "decision")
     _require(
         decision,
-        {"tau", "target_inventory", "underage_weight", "overage_weight", "patient_allocation_cap"},
+        {"tau", "target_inventory", "underage_weight", "overage_weight"},
         "decision",
     )
     if float(decision["tau"]) != 0.9 or float(decision["target_inventory"]) != 280.0:
         raise NewStudyConfigError("The frozen decision pair is tau=0.9 and target_inventory=280")
     if abs(float(decision["underage_weight"]) + float(decision["overage_weight"]) - 1.0) > 1e-12:
         raise NewStudyConfigError("Decision weights must sum to one")
-    if float(decision["patient_allocation_cap"]) <= 0:
-        raise NewStudyConfigError("patient_allocation_cap must be positive")
-
     theory = _mapping(config["theory"], "theory")
     _require(
         theory,
@@ -220,14 +218,22 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         mech,
         {
             "role",
+            "outside_good",
             "rank",
+            "gamma_intercept_mode",
+            "gamma_intercept_source",
+            "gamma_intercept_anchor",
+            "gamma_anchor_quantile",
             "error_scale",
             "day_shock",
+            "quadrature",
             "gauss_hermite_nodes",
+            "quadrature_check_nodes",
             "phi_day_dim",
             "inventory_enters_phi",
+            "hospital_target_inventory",
+            "patient_allocation_cap",
             "calibration_artifact",
-            "warm_start_artifact",
             "mdcev_artifact",
             "synthetic_root",
             "synthetic_pretrain_days",
@@ -241,22 +247,61 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     )
     if mech["role"] != "synthetic_pretraining_only":
         raise NewStudyConfigError("MECH-DGP may only be used as the synthetic-pretraining bridge")
+    if mech["outside_good"] != "linear":
+        raise NewStudyConfigError("The hospital MECH model requires a linear outside good")
     if mech["rank"] != 2:
         raise NewStudyConfigError("MDCEV rank is frozen at 2")
+    if (
+        mech["gamma_intercept_mode"] != "fixed_empirical_anchor"
+        or mech["gamma_intercept_source"] != "train_positive_allocation_quantile"
+        or not math.isclose(float(mech["gamma_intercept_anchor"]), 4.0, rel_tol=0.0, abs_tol=1e-12)
+        or not math.isclose(float(mech["gamma_anchor_quantile"]), 0.9, rel_tol=0.0, abs_tol=1e-12)
+    ):
+        raise NewStudyConfigError("MDCEV gamma intercept must be anchored at the training positive-allocation Q0.9 = 4 U")
     if mech["error_scale"] != "estimated_mle":
-        raise NewStudyConfigError("MDCEV Gumbel error scale must be estimated by maximum likelihood")
-    if mech["day_shock"] != "normal_estimated_mle" or int(mech["gauss_hermite_nodes"]) != 301:
-        raise NewStudyConfigError("MDCEV must estimate a mean-zero Normal day shock with 301-node quadrature")
-    if int(mech["phi_day_dim"]) != 23 or mech["inventory_enters_phi"] is not True:
-        raise NewStudyConfigError("MDCEV phi-day state must use all 23 standardized features including inventory")
-    if Path(str(mech["warm_start_artifact"])).name != "mech_mdcev_rank2_sigma_tau_gh101_mle.npz":
-        raise NewStudyConfigError("MDCEV inventory refinement must use the converged 22-dimensional warm start")
-    if Path(str(mech["mdcev_artifact"])).name != "mech_mdcev_rank2_inventory_sigma_tau_gh301_mle.npz":
-        raise NewStudyConfigError("MDCEV must use the inventory-augmented sigma-tau artifact path")
+        raise NewStudyConfigError("MDCEV Gumbel scale must be estimated conditional on the empirical gamma anchor")
+    if (
+        mech["day_shock"] != "normal_estimated_mle"
+        or mech["quadrature"] != "fixed_gauss_hermite"
+        or int(mech["gauss_hermite_nodes"]) != 61
+        or int(mech["quadrature_check_nodes"]) != 101
+    ):
+        raise NewStudyConfigError("MDCEV requires a mean-zero Normal day shock with GH-61 and GH-101 verification")
+    if int(mech["phi_day_dim"]) != 22 or mech["inventory_enters_phi"] is not False:
+        raise NewStudyConfigError("Hospital phi must use the 22 operational features and exclude inventory")
+    if mech["hospital_target_inventory"] is not None:
+        raise NewStudyConfigError("The hospital MDCEV has no target inventory; G=280 belongs to the decision layer")
+    if mech["patient_allocation_cap"] is not None:
+        raise NewStudyConfigError("The hospital MDCEV has no structural patient-allocation cap")
+    if Path(str(mech["mdcev_artifact"])).name != "mech_mdcev_linear_rank2_gamma4_sigma_mle_gh61.npz":
+        raise NewStudyConfigError("MDCEV must use the linear-outside rank-two GH-61 artifact path")
     if (int(mech["synthetic_pretrain_days"]), int(mech["synthetic_diagnostic_days"])) != (262144, 4096):
         raise NewStudyConfigError("MECH pretraining uses 262144 training days and 4096 diagnostic days")
     if int(mech["conditional_draws"]) != 2048 or int(mech["conditional_chunk_paths"]) != 256:
         raise NewStudyConfigError("MDCEV-PTO Monte Carlo is frozen at 2048 draws in chunks of 256 paths")
+    mech_fit = _mapping(mech["fit"], "mech.fit")
+    _require(
+        mech_fit,
+        {
+            "starts",
+            "adam_steps",
+            "lbfgs_steps",
+            "refine_lbfgs_steps",
+            "learning_rate",
+            "gradient_tolerance",
+        },
+        "mech.fit",
+    )
+    expected_mech_fit = {
+        "starts": 3,
+        "adam_steps": 300,
+        "lbfgs_steps": 100,
+        "refine_lbfgs_steps": 500,
+        "learning_rate": 0.015,
+        "gradient_tolerance": 0.0001,
+    }
+    if any(float(mech_fit[key]) != value for key, value in expected_mech_fit.items()):
+        raise NewStudyConfigError("MDCEV optimizer differs from the frozen two-stage refinement profile")
 
     dat = _mapping(config["dat"], "dat")
     _require(
@@ -384,7 +429,6 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     path_keys = {
         ("data", "processed_root"),
         ("mech", "calibration_artifact"),
-        ("mech", "warm_start_artifact"),
         ("mech", "mdcev_artifact"),
         ("mech", "synthetic_root"),
         ("dat", "config"),

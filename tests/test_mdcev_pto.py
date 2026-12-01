@@ -37,9 +37,14 @@ def test_predict_mdcev_pto_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
     monkeypatch.setattr(
-        pto.MECHMDCEVFit,
+        pto.LinearMDCEVFit,
         "load",
-        lambda _: SimpleNamespace(selected_rank=2, phi_day_dimension=23),
+        lambda _: SimpleNamespace(
+            selected_rank=2,
+            phi_day_dimension=22,
+            inventory_enters_phi=False,
+            outside_good="linear",
+        ),
     )
 
     class FakeMechanism:
@@ -70,20 +75,30 @@ def test_predict_mdcev_pto_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
 def test_predict_mdcev_pto_rejects_nonprotocol_rank(monkeypatch, tmp_path):
     monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
     monkeypatch.setattr(
-        pto.MECHMDCEVFit,
+        pto.LinearMDCEVFit,
         "load",
-        lambda _: SimpleNamespace(selected_rank=1, phi_day_dimension=23),
+        lambda _: SimpleNamespace(
+            selected_rank=1,
+            phi_day_dimension=22,
+            inventory_enters_phi=False,
+            outside_good="linear",
+        ),
     )
     with pytest.raises(ValueError, match="rank at two"):
         pto.predict_mdcev_pto(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)
 
 
-def test_predict_mdcev_pto_rejects_legacy_phi_day_dimension(monkeypatch, tmp_path):
+def test_predict_mdcev_pto_rejects_inventory_augmented_phi_day_dimension(monkeypatch, tmp_path):
     monkeypatch.setattr(pto.MECHCalibration, "load", lambda _: object())
     monkeypatch.setattr(
-        pto.MECHMDCEVFit,
+        pto.LinearMDCEVFit,
         "load",
-        lambda _: SimpleNamespace(selected_rank=2, phi_day_dimension=22),
+        lambda _: SimpleNamespace(
+            selected_rank=2,
+            phi_day_dimension=23,
+            inventory_enters_phi=True,
+            outside_good="linear",
+        ),
     )
-    with pytest.raises(ValueError, match="23"):
+    with pytest.raises(ValueError, match="22-dimensional"):
         pto.predict_mdcev_pto(_fold(), tmp_path / "calibration.json", tmp_path / "fit.npz", draws=4)

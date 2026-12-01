@@ -14,7 +14,6 @@ import tempfile
 from typing import Any, Sequence
 
 import numpy as np
-import pandas as pd
 from .mech_calibration import (
     CALENDAR_FEATURES,
     DAY_FEATURES,
@@ -29,6 +28,16 @@ from .mech_calibration import (
 )
 import torch
 
+from .linear_mdcev import (
+    LinearMDCEVFit,
+    LinearRankFit,
+    PackedLinearMDCEVData,
+    draw_centered_gumbel,
+    fit_linear_mdcev_rank,
+    packed_linear_mdcev_training_data,
+)
+# Legacy definitions remain importable only to reject stale artifacts cleanly;
+# all active fitting and simulation paths are rebound to the linear artifact.
 from .mdcev_ech import (
     BoundedMDCEV,
     COMMON_TARGET,
@@ -36,21 +45,11 @@ from .mdcev_ech import (
     GUMBEL_SCALE_LOWER,
     GUMBEL_SCALE_UPPER,
     PATIENT_CAP,
-    PackedMDCEVData,
-    RankFit,
-    draw_centered_gumbel,
-    draw_day_shock,
-    fit_bounded_mdcev_rank,
-    fit_bounded_mdcev_candidates,
 )
 
 
 SCHEMA = "synthetic_mech_dgp_v1"
 COMPACT_FORMAT = "mech_dgp_csr_v1"
-
-
-def _json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def _sha256(path: Path) -> str:
@@ -254,56 +253,17 @@ class MECHMDCEVFit:
         return fitted
 
 
-def packed_mdcev_training_data(processed: str | Path, calibration: MECHCalibration) -> PackedMDCEVData:
-    """Read only the privacy-safe derived tables and form the full training panel."""
-    processed = Path(processed)
-    if calibration.metadata.get("processed_manifest_sha256") != _sha256(processed / "manifest.json"):
-        raise ValueError("Calibration and processed fold identities do not match")
-    schema = _json(processed / "data_feature_schema.json")
-    if schema.get("order_num_cols") != PATIENT_FEATURES or schema.get("day_feature_cols") != DAY_OPERATIONAL_FEATURES:
-        raise ValueError("Processed feature contract does not match MECH-DGP")
-    daily = pd.read_csv(processed / "daily_features.csv", parse_dates=["decision_day"])
-    daily = daily.loc[daily["split"].eq("train") & daily["supervised_eligible"].astype(bool)].copy()
-    daily = daily.sort_values("decision_day", kind="stable").reset_index(drop=True)
-    table = processed / schema.get("mdcev_patient_day_table", "mdcev_patient_days.csv")
-    columns = [
-        "decision_day",
-        "order_key",
-        "real_demand",
-        "order_label_observed",
-        "split",
-        "supervised_eligible",
-        *PATIENT_FEATURES,
-    ]
-    rows = pd.read_csv(table, usecols=columns, parse_dates=["decision_day"])
-    rows = rows.loc[
-        rows["split"].eq("train")
-        & rows["supervised_eligible"].astype(bool)
-        & rows["order_label_observed"].astype(bool)
-        & rows["decision_day"].isin(daily["decision_day"])
-    ].copy()
-    rows = rows.sort_values(["decision_day", "order_key"], kind="stable").reset_index(drop=True)
-    counts = (
-        rows.groupby("decision_day", sort=True).size().reindex(daily["decision_day"], fill_value=0).to_numpy(np.int64)
-    )
-    offsets = np.r_[0, np.cumsum(counts)]
-    demand = rows.groupby("decision_day")["real_demand"].sum().reindex(daily["decision_day"], fill_value=0.0)
-    if not np.allclose(demand.to_numpy(float), daily["D"].to_numpy(float), atol=1e-8):
-        raise ValueError("Full patient-day allocations do not sum to daily demand")
-    if np.any(daily["It"].to_numpy(float) - daily["D"].to_numpy(float) <= 0):
-        raise ValueError("Bounded-MDCEV likelihood requires positive observed remainder I-D")
-    patient = calibration.standardize_patients(rows[PATIENT_FEATURES].to_numpy(float))
-    day = calibration.standardize_mdcev_day(
-        daily[DAY_OPERATIONAL_FEATURES].to_numpy(float),
-        daily["It"].to_numpy(float),
-    )
-    return PackedMDCEVData.from_arrays(
-        patient,
-        day,
-        rows["real_demand"].to_numpy(float),
-        daily["It"].to_numpy(float),
-        offsets,
-    )
+# The current study deliberately rejects every pre-linear artifact.  Preserve
+# the old class name only for source compatibility and bind the public symbol
+# to the new, metadata-checked artifact before any active helper is defined.
+LegacyBoundedMDCEVFit = MECHMDCEVFit
+MECHMDCEVFit = LinearMDCEVFit
+
+
+def packed_mdcev_training_data(processed: str | Path, calibration: MECHCalibration) -> PackedLinearMDCEVData:
+    """Form the full uncapped :math:`A_t` panel for the linear hospital layer."""
+
+    return packed_linear_mdcev_training_data(processed, calibration)
 
 
 def fit_mdcev_from_processed(
@@ -313,60 +273,52 @@ def fit_mdcev_from_processed(
     warm_start_fit: MECHMDCEVFit | None = None,
     **fit_options,
 ) -> MECHMDCEVFit:
+    """Estimate the fixed-rank linear-outside MDCEV from the processed fold."""
+
     if tuple(ranks) != (2,):
         raise ValueError("The current MECH-DGP protocol fixes the MDCEV interaction rank at two")
     data = packed_mdcev_training_data(processed, calibration)
-    if warm_start_fit is None:
-        selected, fits = fit_bounded_mdcev_candidates(data, ranks=ranks, **fit_options)
-        return MECHMDCEVFit.from_rank_fits(selected, fits, calibration.fingerprint())
+    if warm_start_fit is not None:
+        if (
+            not isinstance(warm_start_fit, LinearMDCEVFit)
+            or warm_start_fit.selected_rank != 2
+            or warm_start_fit.calibration_fingerprint != calibration.fingerprint()
+        ):
+            raise ValueError("Warm-start MDCEV artifact is incompatible with the requested fit")
+        warm_start = LinearRankFit(
+            rank=2,
+            log_likelihood=float("nan"),
+            bic=float("nan"),
+            effective_parameters=0,
+            allocated_parameters=sum(np.asarray(value).size for value in warm_start_fit.state.values()),
+            gumbel_scale=float(warm_start_fit.gumbel_scale),
+            gumbel_scale_mode=warm_start_fit.gumbel_scale_mode,
+            gamma_intercept_mode=warm_start_fit.gamma_intercept_mode,
+            gamma_intercept_anchor=warm_start_fit.gamma_intercept_anchor,
+            day_shock_scale=float(warm_start_fit.day_shock_scale),
+            gradient_inf=float("nan"),
+            quadrature_error_per_day=float("nan"),
+            observation_bin_width=warm_start_fit.observation_bin_width,
+            state_dict={
+                name: torch.as_tensor(value, dtype=data.patient.dtype)
+                for name, value in warm_start_fit.state.items()
+            },
+            converged=True,
+        )
+    else:
+        warm_start = None
 
-    if warm_start_fit.selected_rank != 2 or warm_start_fit.calibration_fingerprint != calibration.fingerprint():
-        raise ValueError("Warm-start MDCEV artifact is incompatible with the requested fit")
-    if warm_start_fit.phi_day_dimension not in {len(DAY_OPERATIONAL_FEATURES), len(DAY_FEATURES)}:
-        raise ValueError("Warm-start MDCEV artifact has an unsupported day dimension")
-    state = {name: np.asarray(value).copy() for name, value in warm_start_fit.state.items()}
-    if warm_start_fit.phi_day_dimension == len(DAY_OPERATIONAL_FEATURES):
-        state["phi_day"] = np.concatenate([state["phi_day"], np.zeros(1, dtype=state["phi_day"].dtype)])
-        state["interaction_day"] = np.vstack(
-            [state["interaction_day"], np.zeros((1, state["interaction_day"].shape[1]), dtype=state["interaction_day"].dtype)]
-        )
-    warm_state = {name: torch.as_tensor(value, dtype=data.patient.dtype) for name, value in state.items()}
-    warm = RankFit(
-        rank=2,
-        log_likelihood=float("nan"),
-        bic=float("nan"),
-        effective_parameters=0,
-        allocated_parameters=sum(value.numel() for value in warm_state.values()),
-        gumbel_scale=warm_start_fit.gumbel_scale,
-        gumbel_scale_near_boundary=False,
-        day_shock_scale=warm_start_fit.day_shock_scale,
-        day_shock_scale_near_zero=False,
-        day_shock_scale_near_upper_boundary=False,
-        gradient_inf=float("nan"),
-        state_dict=warm_state,
-        converged=True,
-    )
     require_convergence = bool(fit_options.pop("require_convergence", True))
-    with torch.no_grad():
-        nested_log_likelihood = float(
-            warm.build_model(day_dim=len(DAY_FEATURES)).log_likelihood(
-                data,
-                target=float(fit_options.get("target", COMMON_TARGET)),
-                cap=float(fit_options.get("cap", PATIENT_CAP)),
-            )
-        )
-    selected = fit_bounded_mdcev_rank(data, 2, warm_start=warm, **fit_options)
+    # Options from the retired bounded likelihood have no meaning under the
+    # linear outside good.  Reject them instead of silently changing the model.
+    retired = {"target", "cap", "warm_start_feature_steps", "warm_start_feature_learning_rate", "lbfgs_rounds"}
+    unexpected = retired.intersection(fit_options)
+    if unexpected:
+        raise TypeError(f"Retired bounded-MDCEV options are not supported: {sorted(unexpected)}")
+    selected = fit_linear_mdcev_rank(data, rank=2, warm_start=warm_start, **fit_options)
     if require_convergence and not selected.converged:
-        raise RuntimeError(f"Inventory-augmented MDCEV refinement did not converge: {selected.gradient_inf}")
-    if selected.log_likelihood + 1e-6 < nested_log_likelihood:
-        raise RuntimeError("Inventory-augmented MDCEV refinement reduced the nested log likelihood")
-    fitted = MECHMDCEVFit.from_rank_fits(selected, [selected], calibration.fingerprint())
-    fitted.diagnostics[0].update(
-        warm_start_phi_day_dimension=warm_start_fit.phi_day_dimension,
-        warm_start_nested_log_likelihood=nested_log_likelihood,
-        log_likelihood_improvement=selected.log_likelihood - nested_log_likelihood,
-    )
-    return fitted
+        raise RuntimeError(f"Linear-outside MDCEV fit did not converge: {selected.gradient_inf}")
+    return LinearMDCEVFit.from_rank_fit(selected, calibration.fingerprint())
 
 
 @dataclass(frozen=True)
@@ -391,22 +343,43 @@ class SyntheticDay:
         return float(self.allocations.sum())
 
 
-def _allocate_bounded_batch(
+def draw_day_shock(rng: np.random.Generator, size: int, scale: float) -> np.ndarray:
+    """Draw the mean-zero shock shared by all patients on a simulated day."""
+
+    scale = float(scale)
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Day-shock scale must be finite and positive")
+    return rng.normal(0.0, scale, size=int(size))
+
+
+def _allocate_linear_batch(
     gamma: np.ndarray,
     phi: np.ndarray,
     counts: np.ndarray,
     inventory: np.ndarray,
     *,
-    target: float,
-    cap: float,
-    iterations: int = 64,
+    iterations: int = 80,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized one-dimensional KKT solve for a variable-cardinality chunk."""
+    """Vectorized KKT solve for the no-cap linear outside good."""
+
+    gamma = np.asarray(gamma, dtype=float)
+    phi = np.asarray(phi, dtype=float)
     counts = np.asarray(counts, dtype=np.int64)
     inventory = np.asarray(inventory, dtype=float)
+    if counts.ndim != 1 or inventory.shape != counts.shape or (counts < 0).any():
+        raise ValueError("Counts and inventories must define one valid row per path")
+    if (inventory < 0).any() or not np.isfinite(inventory).all() or int(iterations) <= 0:
+        raise ValueError("Inventories must be finite and nonnegative")
     offsets = np.r_[0, np.cumsum(counts)]
     if gamma.shape != phi.shape or gamma.shape != (int(offsets[-1]),):
         raise ValueError("Flat MDCEV parameters do not match chunk patient counts")
+    if (
+        not np.isfinite(gamma).all()
+        or not np.isfinite(phi).all()
+        or (gamma <= 0).any()
+        or (phi <= 0).any()
+    ):
+        raise ValueError("gamma and phi must be finite and positive")
     width = max(1, int(counts.max(initial=0)))
     gamma_pad = np.ones((len(counts), width), dtype=float)
     phi_pad = np.zeros((len(counts), width), dtype=float)
@@ -417,36 +390,44 @@ def _allocate_bounded_batch(
         gamma_pad[day_index, within_day] = gamma
         phi_pad[day_index, within_day] = phi
         valid[day_index, within_day] = True
-    low = float(target) / (inventory + float(cap) * counts)
-    high = np.maximum(float(target) / inventory, phi_pad.max(axis=1)) * (1.0 + 1e-12)
 
     def dose(multiplier: np.ndarray) -> np.ndarray:
         raw = gamma_pad * np.maximum(phi_pad / multiplier[:, None] - 1.0, 0.0)
-        return np.where(valid, np.minimum(float(cap), raw), 0.0)
+        return np.where(valid, raw, 0.0)
 
+    unconstrained = dose(np.ones(len(counts), dtype=float))
+    slack = unconstrained.sum(axis=1) <= inventory
+    low = np.ones(len(counts), dtype=float)
+    high = np.maximum(1.0, phi_pad.max(axis=1))
+    binding = ~slack
     for _ in range(int(iterations)):
         middle = 0.5 * (low + high)
-        gap = float(target) / middle + dose(middle).sum(axis=1) - inventory
-        move_low = gap > 0
+        move_low = binding & (dose(middle).sum(axis=1) > inventory)
         low = np.where(move_low, middle, low)
-        high = np.where(move_low, high, middle)
-    shadow = 0.5 * (low + high)
+        high = np.where(binding & ~move_low, middle, high)
+    shadow = np.where(slack, 1.0, 0.5 * (low + high))
     padded = dose(shadow)
-    remainder = float(target) / shadow
-    if np.max(np.abs(remainder + padded.sum(axis=1) - inventory), initial=0.0) > 1e-7:
-        raise RuntimeError("Batched bounded-MDCEV resource equation did not converge")
+    remainder = np.maximum(inventory - padded.sum(axis=1), 0.0)
+    tolerance = 1e-9 * np.maximum(1.0, inventory)
+    if np.any(binding & (np.abs(padded.sum(axis=1) - inventory) > tolerance)):
+        raise RuntimeError("Batched linear-MDCEV resource equation did not converge")
+    remainder[binding] = 0.0
     allocation = np.concatenate([padded[j, :count] for j, count in enumerate(counts)]) if offsets[-1] else np.empty(0)
     return allocation, remainder, shadow
 
 
 class MECHDGP:
-    """Hierarchical simulator ending in a fitted bounded-MDCEV allocation."""
+    """Hierarchical simulator ending in a fitted linear-outside allocation."""
 
     def __init__(self, calibration: MECHCalibration, mdcev_fit: MECHMDCEVFit):
         if mdcev_fit.calibration_fingerprint != calibration.fingerprint():
-            raise ValueError("Bounded-MDCEV fit was estimated with a different calibration artifact")
-        if mdcev_fit.phi_day_dimension != len(DAY_FEATURES):
-            raise ValueError("MECH-DGP simulation requires inventory in the 23-dimensional phi day state")
+            raise ValueError("Linear MDCEV fit was estimated with a different calibration artifact")
+        if mdcev_fit.phi_day_dimension != len(DAY_OPERATIONAL_FEATURES):
+            raise ValueError("MECH-DGP requires the 22-dimensional inventory-free phi day state")
+        if mdcev_fit.outside_good != "linear" or mdcev_fit.inventory_enters_phi:
+            raise ValueError("MECH-DGP requires the linear hospital outside good and excludes inventory from phi")
+        if mdcev_fit.patient_allocation_cap is not None or mdcev_fit.hospital_target_inventory is not None:
+            raise ValueError("MECH-DGP hospital allocation has neither a patient cap nor a target inventory")
         self.calibration = calibration
         self.mdcev_fit = mdcev_fit
         self.mdcev = mdcev_fit.build_model()
@@ -476,7 +457,7 @@ class MECHDGP:
         all_patients = np.vstack(all_by_day) if all_offsets[-1] else np.empty((0, len(PATIENT_FEATURES)), dtype=float)
         if len(all_patients):
             standardized_patient = self.calibration.standardize_patients(all_patients)
-            standardized_day = self.calibration.standardize_mdcev_day(day_operational, inventory)
+            standardized_day = self.calibration.standardize_day_operational(day_operational)
             row_day = np.repeat(standardized_day, all_counts, axis=0)
             with torch.no_grad():
                 log_gamma, deterministic_log_phi = self.mdcev.log_parameters(
@@ -496,13 +477,11 @@ class MECHDGP:
         else:
             gamma = np.empty(0)
             phi = np.empty(0)
-        allocation, remainder, shadow = _allocate_bounded_batch(
+        allocation, remainder, shadow = _allocate_linear_batch(
             gamma,
             phi,
             all_counts,
             inventory,
-            target=self.mdcev_fit.target,
-            cap=self.mdcev_fit.cap,
         )
         return [
             SyntheticDay(
@@ -575,7 +554,7 @@ class MECHDGP:
             counts = np.asarray([len(values) for values in all_by_path], dtype=np.int64)
             all_patients = np.vstack(all_by_path) if counts.sum() else np.empty((0, len(PATIENT_FEATURES)))
             standardized_patient = self.calibration.standardize_patients(all_patients)
-            standardized_day = self.calibration.standardize_mdcev_day(day_operational, float(inventory))
+            standardized_day = self.calibration.standardize_day_operational(day_operational)
             # Every conditional path shares the same observed morning state;
             # repeat that one state once for each patient in the packed paths.
             row_day = np.repeat(standardized_day[None, :], int(counts.sum()), axis=0)
@@ -595,18 +574,12 @@ class MECHDGP:
                 + np.repeat(day_shock, counts)
                 + draw_centered_gumbel(rng, len(all_patients), scale=self.mdcev_fit.gumbel_scale)
             )
-            _, remainder, _ = _allocate_bounded_batch(
+            _, remainder, _ = _allocate_linear_batch(
                 gamma,
                 phi,
                 counts,
                 np.full(paths, float(inventory)),
-                target=self.mdcev_fit.target,
-                cap=self.mdcev_fit.cap,
             )
-            # At the exact no-demand corner the KKT root is G / I.  Finite
-            # bisection can leave the reconstructed demand a few ulps below
-            # zero, so project only that numerical residue back to the
-            # model's physical support.
             result[start : start + paths] = np.clip(float(inventory) - remainder, 0.0, float(inventory))
         return result
 
@@ -731,7 +704,7 @@ class MECHDGP:
             "inventory_col": "It",
             "demand_support_upper": float(self.calibration.inventory.upper),
             "demand_grid_step": None,
-            "patient_dose_cap": float(self.mdcev_fit.cap),
+            "patient_dose_cap": None,
             "order_num_cols": PATIENT_FEATURES,
             "order_cat_cols": [],
             "day_feature_cols": DAY_OPERATIONAL_FEATURES,
@@ -761,16 +734,26 @@ class MECHDGP:
                 "mdcev_rank": self.mdcev_fit.selected_rank,
                 "phi_day_dimension": self.mdcev_fit.phi_day_dimension,
                 "phi_day_dim": self.mdcev_fit.phi_day_dimension,
-                "inventory_enters_phi": True,
+                "outside_good": "linear",
+                "inventory_enters_phi": False,
+                "hospital_target_inventory": None,
+                "patient_allocation_cap": None,
+                "gamma_intercept_mode": self.mdcev_fit.gamma_intercept_mode,
+                "gamma_intercept_anchor": self.mdcev_fit.gamma_intercept_anchor,
                 "gumbel_scale": self.mdcev_fit.gumbel_scale,
                 "gumbel_scale_mode": self.mdcev_fit.gumbel_scale_mode,
                 "day_shock_distribution": "normal_mean_zero",
                 "day_shock_scale": self.mdcev_fit.day_shock_scale,
                 "day_shock_variance": self.mdcev_fit.day_shock_scale**2,
                 "day_shock_scale_mode": self.mdcev_fit.day_shock_scale_mode,
-                "gauss_hermite_nodes": GAUSS_HERMITE_NODES,
-                "G": self.mdcev_fit.target,
-                "patient_cap": self.mdcev_fit.cap,
+                "gauss_hermite_nodes": self.mdcev_fit.quadrature_nodes,
+                "observation_bin_width": self.mdcev_fit.observation_bin_width,
+                "blood_center_decision_target": {
+                    "symbol": "G",
+                    "value": None,
+                    "source": "downstream_study_config",
+                    "part_of_hospital_allocation": False,
+                },
                 "patient_count_support": "training_max_top_code",
                 "patient_dimension": len(PATIENT_FEATURES),
                 "day_dimension": len(DAY_FEATURES),

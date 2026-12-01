@@ -3,7 +3,7 @@ study_name: new
 seed: 20261130
 
 data:
-  processed_root: tmp/preprocess_mech_no_means
+  processed_root: Data/processed_new
   fold: final2020
   train_start: 2013-01-18
   train_end: 2019-12-28
@@ -21,7 +21,6 @@ decision:
   target_inventory: 280.0
   underage_weight: 0.9
   overage_weight: 0.1
-  patient_allocation_cap: 20.0
 
 theory:
   family: simple_analytic_quantile
@@ -37,15 +36,23 @@ theory:
 
 mech:
   role: synthetic_pretraining_only
+  outside_good: linear
   rank: 2
+  gamma_intercept_mode: fixed_empirical_anchor
+  gamma_intercept_source: train_positive_allocation_quantile
+  gamma_intercept_anchor: 4.0
+  gamma_anchor_quantile: 0.9
   error_scale: estimated_mle
   day_shock: normal_estimated_mle
-  gauss_hermite_nodes: 301
-  phi_day_dim: 23
-  inventory_enters_phi: true
-  calibration_artifact: outputs/new/artifacts/mech_calibration.json
-  warm_start_artifact: outputs/new/artifacts/mech_mdcev_rank2_sigma_tau_gh101_mle.npz
-  mdcev_artifact: outputs/new/artifacts/mech_mdcev_rank2_inventory_sigma_tau_gh301_mle.npz
+  quadrature: fixed_gauss_hermite
+  gauss_hermite_nodes: 61
+  quadrature_check_nodes: 101
+  phi_day_dim: 22
+  inventory_enters_phi: false
+  hospital_target_inventory: null
+  patient_allocation_cap: null
+  calibration_artifact: outputs/new/artifacts/mech_calibration_linear_no_cap.json
+  mdcev_artifact: outputs/new/artifacts/mech_mdcev_linear_rank2_gamma4_sigma_mle_gh61.npz
   synthetic_root: outputs/new/artifacts/mech_pretraining
   synthetic_pretrain_days: 262144
   synthetic_diagnostic_days: 4096
@@ -53,14 +60,12 @@ mech:
   conditional_chunk_paths: 256
   seed: 2026111401
   fit:
-    starts: 1
-    warm_start_feature_steps: 100
-    warm_start_feature_learning_rate: 0.005
-    adam_steps: 1000
-    lbfgs_steps: 1200
-    lbfgs_rounds: 4
-    learning_rate: 0.0005
-    gradient_tolerance: 0.001
+    starts: 3
+    adam_steps: 300
+    lbfgs_steps: 100
+    refine_lbfgs_steps: 500
+    learning_rate: 0.015
+    gradient_tolerance: 0.0001
 
 dat:
   config: DAT/configs/main.yaml

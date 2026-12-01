@@ -6,8 +6,9 @@ from pathlib import Path
 
 import numpy as np
 
-from axid_synthetic.generator_mech import MECHDGP, MECHMDCEVFit
-from axid_synthetic.mech_calibration import DAY_FEATURES, DAY_OPERATIONAL_FEATURES, PATIENT_FEATURES, MECHCalibration
+from axid_synthetic.generator_mech import MECHDGP
+from axid_synthetic.linear_mdcev import LinearMDCEVFit
+from axid_synthetic.mech_calibration import DAY_OPERATIONAL_FEATURES, PATIENT_FEATURES, MECHCalibration
 
 
 def predict_mdcev_pto(
@@ -42,11 +43,15 @@ def predict_mdcev_pto(
 
     calibration_path, mdcev_path = Path(calibration_path), Path(mdcev_path)
     calibration = MECHCalibration.load(calibration_path)
-    fitted = MECHMDCEVFit.load(mdcev_path)
+    fitted = LinearMDCEVFit.load(mdcev_path)
     if fitted.selected_rank != 2:
         raise ValueError("The current MECH-DGP protocol fixes the interaction rank at two")
-    if fitted.phi_day_dimension != len(DAY_FEATURES):
-        raise ValueError("MDCEV-PTO requires standardized inventory in the 23-dimensional phi day state")
+    if fitted.phi_day_dimension != len(DAY_OPERATIONAL_FEATURES):
+        raise ValueError("MDCEV-PTO requires the 22-dimensional operational phi state with inventory excluded")
+    if getattr(fitted, "inventory_enters_phi", False):
+        raise ValueError("Opening inventory may enter the hospital resource constraint, not phi")
+    if getattr(fitted, "outside_good", "linear") != "linear":
+        raise ValueError("MDCEV-PTO requires the linear outside-good hospital model")
     mechanism = MECHDGP(calibration, fitted)
 
     daily = data.daily_split("eval").sort_values("decision_day", kind="stable").reset_index(drop=True)

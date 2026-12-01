@@ -26,10 +26,22 @@ def test_new_study_config_freezes_data_decision_and_algorithms():
     assert str(config["data"]["test_end"]) == "2020-11-30"
     assert config["data"]["training_protocol"] == "fixed_steps_no_validation"
     assert config["mech"]["rank"] == 2
-    assert config["mech"]["phi_day_dim"] == 23
-    assert config["mech"]["inventory_enters_phi"] is True
+    assert config["mech"]["outside_good"] == "linear"
+    assert config["mech"]["gamma_intercept_mode"] == "fixed_empirical_anchor"
+    assert config["mech"]["gamma_intercept_source"] == "train_positive_allocation_quantile"
+    assert config["mech"]["gamma_intercept_anchor"] == 4.0
+    assert config["mech"]["gamma_anchor_quantile"] == 0.9
+    assert config["mech"]["error_scale"] == "estimated_mle"
+    assert config["mech"]["quadrature"] == "fixed_gauss_hermite"
+    assert config["mech"]["gauss_hermite_nodes"] == 61
+    assert config["mech"]["quadrature_check_nodes"] == 101
+    assert config["mech"]["phi_day_dim"] == 22
+    assert config["mech"]["inventory_enters_phi"] is False
+    assert config["mech"]["hospital_target_inventory"] is None
+    assert config["mech"]["patient_allocation_cap"] is None
     assert config["mech"]["conditional_draws"] == 2048
     assert config["mech"]["conditional_chunk_paths"] == 256
+    assert config["mech"]["fit"]["refine_lbfgs_steps"] == 500
     assert config["mech"]["synthetic_pretrain_days"] == 262144
     assert config["mech"]["synthetic_diagnostic_days"] == 4096
     assert config["dat"]["pretraining"]["steps"] == 4096
@@ -80,8 +92,15 @@ def test_new_study_config_defines_p1_p2_p3_and_two_service_metrics():
     ("mutate", "message"),
     [
         (lambda value: value["mech"].update(rank=1), "rank is frozen at 2"),
-        (lambda value: value["mech"].update(phi_day_dim=22), "phi"),
-        (lambda value: value["mech"].update(inventory_enters_phi=False), "inventory"),
+        (lambda value: value["mech"].update(gamma_intercept_anchor=5.0), "gamma intercept"),
+        (
+            lambda value: value["mech"].update(error_scale="fixed_identification_normalization"),
+            "estimated conditional",
+        ),
+        (lambda value: value["mech"].update(phi_day_dim=23), "phi"),
+        (lambda value: value["mech"].update(inventory_enters_phi=True), "inventory"),
+        (lambda value: value["mech"].update(hospital_target_inventory=280.0), "no target inventory"),
+        (lambda value: value["mech"].update(patient_allocation_cap=20.0), "no structural"),
         (lambda value: value["data"].update(test_start="2019-01-01"), "test window"),
         (lambda value: value["theory"].update(performance_comparisons=True), "no performance comparisons"),
         (lambda value: value["evaluation"]["metrics"].append("P_Oracle"), "exclude P_Oracle"),
@@ -103,6 +122,10 @@ def test_new_study_config_rejects_design_drift(mutate, message):
             {"command": "bridge", "stage": "fit-mdcev", "mdcev_rank": 2},
         ),
         (["real", "--group", "all"], {"command": "real", "protocols": ["P1", "P2", "P3"]}),
+        (
+            ["real", "--group", "iid-mdcev-saa"],
+            {"command": "real", "protocols": ["IID-MDCEV-SAA"]},
+        ),
         (["summarize", "--run", "paper"], {"command": "summarize", "run": "paper"}),
     ],
 )
