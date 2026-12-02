@@ -1,4 +1,4 @@
-"""Frozen 2013--2018 training and held-out 2020 evaluation for nine methods."""
+"""Frozen nine-method fits with full 2019 validation and 2020 test evaluation."""
 
 from __future__ import annotations
 
@@ -9,21 +9,29 @@ import numpy as np
 import pandas as pd
 import torch
 
+from .config import load_config
 from .data import FoldData
 from .evaluation import evaluate, paired_moving_block_bootstrap
 from .io import save_json, sha256
 from .real_study import (
     BASELINE_CONFIGS,
+    ROOT,
+    STOCHASTIC_BASELINES,
+    _common_model_config,
     _dat_config,
     _fit_cell,
+    _fixed_steps,
     _is_smoke_runtime,
     _path,
     _single_tau_target,
     _validate_real_fold,
 )
+from .registry import backend as model_backend
 from .runtime import cpu_state, prepare_fit
 
 
+PROTOCOL_VERSION = "iid_nine_dual_eval_v2"
+EVALUATION_ROLES = ("validation", "test")
 METHODS = (
     "L-PTO",
     "GB-PTO",
@@ -47,6 +55,32 @@ BACKENDS = {
 }
 STOCHASTIC_METHODS = frozenset(("Deep-PTO", "Set-PTO", "DeepQR", "Set-QR", "DAT"))
 REFERENCE = "DAT"
+
+
+class _EvaluationView:
+    """Read-only view mapping every backend's legacy ``eval`` alias to one role."""
+
+    def __init__(self, data, role: str):
+        if role not in EVALUATION_ROLES:
+            raise ValueError("Evaluation view must be validation or test")
+        self._data = data
+        self.eval_role = role
+        self.evaluation_roles = (role,)
+
+    def __getattr__(self, name):
+        return getattr(self._data, name)
+
+    def _role(self, split):
+        return self.eval_role if str(split) == "eval" else split
+
+    def daily_split(self, split):
+        return self._data.daily_split(self._role(split))
+
+    def order_split(self, split):
+        return self._data.order_split(self._role(split))
+
+    def patient_arrays(self, split):
+        return self._data.patient_arrays(self._role(split))
 
 
 def _method_seeds(method: str, config) -> list[int]:
@@ -93,7 +127,12 @@ def _summary(seed_frame: pd.DataFrame, tau: float, target: float) -> pd.DataFram
         frame = seed_frame.loc[seed_frame.method.eq(method)]
         if frame.empty:
             raise ValueError(f"Missing metrics for {method}")
-        row = {"method": method, "seeds": len(frame), "test_days": int(frame.test_days.iloc[0])}
+        row = {
+            "method": method,
+            "seeds": len(frame),
+            "evaluation_role": str(frame.evaluation_role.iloc[0]),
+            "evaluation_days": int(frame.evaluation_days.iloc[0]),
+        }
         for metric in metrics:
             row[metric] = float(frame[metric].mean())
             row[f"{metric}_seed_sd"] = float(frame[metric].std(ddof=1)) if len(frame) > 1 else 0.0
@@ -107,37 +146,63 @@ def _model_configs(config) -> dict[str, Path]:
     return result
 
 
+def _selected_config(cell, config, data, seed, smoke):
+    if cell["label"] == "DAT":
+        selected = _dat_config(config, data, seed, cell)
+        if smoke:
+            selected["training"].update(max_steps=2, epochs=1)
+        return selected
+    method = cell["backend"]
+    selected = load_config(ROOT / BASELINE_CONFIGS[method])
+    if method in STOCHASTIC_BASELINES:
+        selected = _fixed_steps(
+            selected,
+            2 if smoke else int(config["dat"]["real_training"]["steps"]),
+            len(data.daily_split("train")),
+        )
+    return _common_model_config(selected, config, data, seed)
+
+
+def _artifact_prediction(cell, artifact, config, data, seed, smoke, role):
+    if artifact is None:
+        raise ValueError(f"{cell['label']} did not return a replayable artifact")
+    method = "DAT" if cell["label"] == "DAT" else cell["backend"]
+    selected = _selected_config(cell, config, data, seed, smoke)
+    prediction = model_backend(method, "inference").predict_artifact(
+        artifact, _EvaluationView(data, role), selected
+    )
+    values = np.asarray(prediction, float)
+    if values.ndim == 2 and values.shape[1] == 1:
+        values = values[:, 0]
+    expected = len(data.daily_split(role))
+    if values.shape != (expected,) or not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError(f"{cell['label']} returned invalid or misaligned {role} quantiles")
+    return values
+
+
 def _fit_dat_final_checkpoint(cell, config, data, seed, smoke):
-    """Fit DAT for the fixed budget; 2019 is diagnostic and never selects weights."""
+    """Fit DAT for the fixed budget; 2019 evaluates but never selects weights."""
 
     from datransformer.experiments import experiment_config
     from datransformer.trainer import fit_daily, new_dat, predict, scalar_config
 
-    selected = _dat_config(config, data, seed, cell)
-    if smoke:
-        selected["training"].update(max_steps=2, epochs=1)
+    selected = _selected_config(cell, config, data, seed, smoke)
     tau = float(selected["taus"][0])
     selected = scalar_config(selected, tau)
     outer_seed = int(selected["seed"])
     selected["seed"] = outer_seed + int(round(tau * 10000))
-    training, evaluation, validation, epochs = prepare_fit(data, selected)
+    training, evaluation, _validation, epochs = prepare_fit(data, selected)
     selected["model"]["head"]["initial_quantile"] = float(
         np.quantile(training.daily.D.to_numpy(float), tau, method="higher")
     )
     model = new_dat(data, selected)
     result = fit_daily(model, "DAT", training, data, selected, epochs, validation=None)
-    validation_prediction = predict(model, "DAT", validation, data, selected)[:, 0]
-    validation_residual = validation.daily.D.to_numpy(float) - validation_prediction
     result.update(
         {
             "training_mode": "scratch_fixed_final_checkpoint",
             "outer_seed": outer_seed,
             "effective_torch_seed": int(selected["seed"]),
-            "validation_role": "diagnostic_only",
-            "validation_days": int(len(validation_prediction)),
-            "validation_pinball": float(
-                np.maximum(tau * validation_residual, (tau - 1.0) * validation_residual).mean()
-            ),
+            "validation_role": "evaluation_only",
         }
     )
     prediction = predict(model, "DAT", evaluation, data, selected)[:, 0]
@@ -155,8 +220,198 @@ def _fit_dat_final_checkpoint(cell, config, data, seed, smoke):
     return prediction, result, artifact
 
 
+def _prediction_frame(daily, predictions, config):
+    columns = {"decision_day": daily.decision_day.reset_index(drop=True)}
+    for method in METHODS:
+        for index, seed in enumerate(_method_seeds(method, config)):
+            columns[f"{method}__seed_{seed}"] = predictions[method][index]
+    return pd.DataFrame(columns)
+
+
+def _predictions_from_frame(frame, config):
+    result = {}
+    for method in METHODS:
+        columns = [f"{method}__seed_{seed}" for seed in _method_seeds(method, config)]
+        if not set(columns) <= set(frame):
+            raise ValueError(f"Saved predictions are incomplete for {method}")
+        result[method] = frame[columns].to_numpy(float).T
+    return result
+
+
+def _seed_metrics(role, daily, predictions, train_demand, config):
+    tau, target = _single_tau_target(config)
+    records = []
+    for method in METHODS:
+        for seed, values in zip(_method_seeds(method, config), predictions[method]):
+            metric = evaluate(
+                values[:, None],
+                daily.D.to_numpy(float),
+                daily.It.to_numpy(float),
+                train_demand,
+                [tau],
+                [target],
+            )[0]
+            records.append(
+                {
+                    "evaluation_role": role,
+                    "method": method,
+                    "seed": seed,
+                    "MeanCost": metric["MeanCost"],
+                    f"Coverage_{tau:g}": metric["coverage"],
+                    f"SL_{target:g}": metric["SL_G"],
+                    "Pinball": metric["pinball"],
+                    "P_vs_SAA": metric["P"],
+                    "mean_allocation": metric["mean_q"],
+                    "zero_allocation_share": metric["binding_share"],
+                    "evaluation_days": metric["days"],
+                }
+            )
+    return pd.DataFrame(records)
+
+
+def _write_role_outputs(output, role, daily, predictions, train_demand, config, smoke):
+    _prediction_frame(daily, predictions, config).to_csv(output / f"{role}_daily_quantiles.csv", index=False)
+    tau, target = _single_tau_target(config)
+    seed_frame = _seed_metrics(role, daily, predictions, train_demand, config)
+    seed_frame.to_csv(output / f"{role}_seed_metrics.csv", index=False)
+    _summary(seed_frame, tau, target).to_csv(output / f"{role}_summary.csv", index=False)
+
+    bootstrap = config["evaluation"]["bootstrap"]
+    kwargs = dict(
+        predictions=predictions,
+        reference=REFERENCE,
+        demand=daily.D.to_numpy(float),
+        inventory=daily.It.to_numpy(float),
+        training_demand=train_demand,
+        tau=tau,
+        target=target,
+        replicates=100 if smoke else int(bootstrap["replicates"]),
+    )
+    offset = 0 if role == "validation" else 100
+    inference = paired_moving_block_bootstrap(
+        **kwargs,
+        block_days=int(bootstrap["block_days"]),
+        seed=int(config["seed"]) + offset,
+    )
+    robust = paired_moving_block_bootstrap(
+        **kwargs,
+        block_days=int(bootstrap["robustness_block_days"]),
+        seed=int(config["seed"]) + offset + 1,
+    )
+    pd.DataFrame(inference).to_csv(output / f"{role}_paired_block_bootstrap_7d.csv", index=False)
+    pd.DataFrame(robust).to_csv(output / f"{role}_paired_block_bootstrap_14d.csv", index=False)
+
+
+def _write_plan(output, config, smoke):
+    save_json(
+        output / "plan.json",
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "group": "iid-nine",
+            "cells": _plan(config),
+            "reference": REFERENCE,
+            "training_window": [str(config["data"]["train_start"]), str(config["data"]["train_end"])],
+            "validation_window": [
+                str(config["data"]["validation_start"]),
+                str(config["data"]["validation_end"]),
+            ],
+            "test_window": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
+            "validation_role": "full evaluation only; no tuning or checkpoint selection",
+            "hyperparameter_search": False,
+            "smoke": bool(smoke),
+            "config_hash": config.get("_meta", {}).get("config_hash"),
+        },
+    )
+
+
+def _write_manifest(output, config, data, smoke):
+    tau, target = _single_tau_target(config)
+    bootstrap = config["evaluation"]["bootstrap"]
+    model_configs = _model_configs(config)
+    save_json(
+        output / "manifest.json",
+        {
+            "complete": True,
+            "protocol_version": PROTOCOL_VERSION,
+            "group": "iid-nine",
+            "methods": list(METHODS),
+            "primary_reference": REFERENCE,
+            "config_hash": config.get("_meta", {}).get("config_hash"),
+            "data_identity": data.identity,
+            "evaluation_roles": list(EVALUATION_ROLES),
+            "evaluation_periods": {
+                "validation": [str(config["data"]["validation_start"]), str(config["data"]["validation_end"])],
+                "test": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
+            },
+            "training_protocol": config["data"]["training_protocol"],
+            "hyperparameter_search": False,
+            "metrics": ["MeanCost", f"Coverage_{tau:g}", f"SL_{target:g}", "Pinball", "P_vs_SAA"],
+            "bootstrap": {
+                "type": "paired_moving_block",
+                "roles": list(EVALUATION_ROLES),
+                "replicates": 100 if smoke else int(bootstrap["replicates"]),
+                "block_days": [int(bootstrap["block_days"]), int(bootstrap["robustness_block_days"])],
+            },
+            "model_configs": {
+                method: {"path": str(path), "sha256": sha256(path)} for method, path in model_configs.items()
+            },
+            "artifacts": {
+                str(path.relative_to(output)): sha256(path)
+                for path in output.rglob("*")
+                if path.is_file() and path.name != "manifest.json"
+            },
+        },
+    )
+
+
+def _remove_legacy_outputs(output):
+    for name in (
+        "daily_quantiles.csv",
+        "seed_metrics.csv",
+        "summary.csv",
+        "paired_block_bootstrap_7d.csv",
+        "paired_block_bootstrap_14d.csv",
+    ):
+        path = output / name
+        if path.is_file():
+            path.unlink()
+
+
+def _upgrade_test_only_output(output, config, data, smoke):
+    """Replay trusted local artifacts to add validation without refitting."""
+
+    legacy = pd.read_csv(output / "daily_quantiles.csv", parse_dates=["decision_day"])
+    test = data.daily_split("test").reset_index(drop=True)
+    if not legacy.decision_day.equals(test.decision_day.reset_index(drop=True)):
+        raise ValueError("Legacy test predictions do not align with the frozen 2020 fold")
+    predictions = {"test": _predictions_from_frame(legacy, config), "validation": {}}
+    for cell in _plan(config):
+        values = []
+        for seed in cell["seeds"]:
+            artifact_path = output / "fits" / cell["label"] / str(seed) / "artifact.pt"
+            artifact = torch.load(artifact_path, map_location="cpu", weights_only=False)
+            values.append(_artifact_prediction(cell, artifact, config, data, seed, smoke, "validation"))
+        predictions["validation"][cell["label"]] = np.vstack(values)
+
+    train_demand = data.daily_split("train").D.to_numpy(float)
+    for role in EVALUATION_ROLES:
+        _write_role_outputs(
+            output,
+            role,
+            data.daily_split(role).reset_index(drop=True),
+            predictions[role],
+            train_demand,
+            config,
+            smoke,
+        )
+    _remove_legacy_outputs(output)
+    _write_plan(output, config, smoke)
+    _write_manifest(output, config, data, smoke)
+    return output
+
+
 def run_iid_nine(config, smoke: bool = False) -> Path:
-    """Run one frozen specification per method; never tune against 2020."""
+    """Fit once on 2013--2018 and evaluate fully on both 2019 and 2020."""
 
     if bool(smoke) != _is_smoke_runtime(config):
         raise ValueError("Smoke IID-nine runs must use the isolated smoke output namespace")
@@ -167,49 +422,42 @@ def run_iid_nine(config, smoke: bool = False) -> Path:
         manifest_path = output / "manifest.json"
         if manifest_path.is_file():
             existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if existing.get("complete") and existing.get("config_hash") == config.get("_meta", {}).get(
+            compatible = existing.get("complete") and existing.get("config_hash") == config.get("_meta", {}).get(
                 "config_hash"
-            ):
+            )
+            if compatible and existing.get("protocol_version") == PROTOCOL_VERSION:
                 return output
+            if compatible and (output / "daily_quantiles.csv").is_file():
+                return _upgrade_test_only_output(output, config, data, smoke)
         raise ValueError(f"Incomplete or incompatible IID-nine output exists: {output}")
     output.mkdir(parents=True)
+    _write_plan(output, config, smoke)
 
-    plan = _plan(config)
-    save_json(
-        output / "plan.json",
-        {
-            "group": "iid-nine",
-            "cells": plan,
-            "reference": REFERENCE,
-            "training_window": [str(config["data"]["train_start"]), str(config["data"]["train_end"])],
-            "validation_role": "2019 diagnostic only; no tuning or checkpoint selection",
-            "test_window": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
-            "hyperparameter_search": False,
-            "smoke": bool(smoke),
-            "config_hash": config.get("_meta", {}).get("config_hash"),
-        },
-    )
-
-    test = data.daily_split("test").reset_index(drop=True)
-    train_demand = data.daily_split("train").D.to_numpy(float)
-    predictions: dict[str, np.ndarray] = {}
+    daily = {role: data.daily_split(role).reset_index(drop=True) for role in EVALUATION_ROLES}
+    predictions = {role: {} for role in EVALUATION_ROLES}
     seed_records = []
-    for cell in plan:
-        values = []
+    for cell in _plan(config):
+        role_values = {role: [] for role in EVALUATION_ROLES}
         for seed in cell["seeds"]:
             if cell["label"] == "DAT":
-                prediction, training, artifact = _fit_dat_final_checkpoint(cell, config, data, seed, smoke)
+                test_prediction, training, artifact = _fit_dat_final_checkpoint(cell, config, data, seed, smoke)
             else:
-                prediction, training, artifact = _fit_cell(cell, config, data, seed, smoke)
-            prediction = np.asarray(prediction, float)
-            if prediction.shape != (len(test),) or not np.isfinite(prediction).all() or (prediction < 0).any():
+                test_prediction, training, artifact = _fit_cell(cell, config, data, seed, smoke)
+            test_prediction = np.asarray(test_prediction, float)
+            if (
+                test_prediction.shape != (len(daily["test"]),)
+                or not np.isfinite(test_prediction).all()
+                or (test_prediction < 0).any()
+            ):
                 raise ValueError(f"{cell['label']} returned invalid or misaligned test quantiles")
-            values.append(prediction)
+            role_values["test"].append(test_prediction)
+            role_values["validation"].append(
+                _artifact_prediction(cell, artifact, config, data, seed, smoke, "validation")
+            )
             fit_dir = output / "fits" / cell["label"] / str(seed)
             fit_dir.mkdir(parents=True)
             save_json(fit_dir / "training.json", training)
-            if artifact is not None:
-                torch.save(artifact, fit_dir / "artifact.pt")
+            torch.save(artifact, fit_dir / "artifact.pt")
             seed_records.append(
                 {
                     "method": cell["label"],
@@ -217,93 +465,15 @@ def run_iid_nine(config, smoke: bool = False) -> Path:
                     "effective_torch_seed": training.get("effective_torch_seed", seed),
                 }
             )
-        predictions[cell["label"]] = np.vstack(values)
+        for role in EVALUATION_ROLES:
+            predictions[role][cell["label"]] = np.vstack(role_values[role])
 
-    daily_columns = {"decision_day": test.decision_day}
-    for method in METHODS:
-        for index, seed in enumerate(_method_seeds(method, config)):
-            daily_columns[f"{method}__seed_{seed}"] = predictions[method][index]
-    pd.DataFrame(daily_columns).to_csv(output / "daily_quantiles.csv", index=False)
-
-    tau, target = _single_tau_target(config)
-    seed_metrics = []
-    for method in METHODS:
-        for seed, values in zip(_method_seeds(method, config), predictions[method]):
-            metric = evaluate(
-                values[:, None],
-                test.D.to_numpy(float),
-                test.It.to_numpy(float),
-                train_demand,
-                [tau],
-                [target],
-            )[0]
-            seed_metrics.append(
-                {
-                    "method": method,
-                    "seed": seed,
-                    "MeanCost": metric["MeanCost"],
-                    f"Coverage_{tau:g}": metric["coverage"],
-                    f"SL_{target:g}": metric["SL_G"],
-                    "Pinball": metric["pinball"],
-                    "P_vs_SAA": metric["P"],
-                    "mean_allocation": metric["mean_q"],
-                    "zero_allocation_share": metric["binding_share"],
-                    "test_days": metric["days"],
-                }
-            )
-    seed_frame = pd.DataFrame(seed_metrics)
-    seed_frame.to_csv(output / "seed_metrics.csv", index=False)
-    _summary(seed_frame, tau, target).to_csv(output / "summary.csv", index=False)
-
-    bootstrap = config["evaluation"]["bootstrap"]
-    kwargs = dict(
-        predictions=predictions,
-        reference=REFERENCE,
-        demand=test.D.to_numpy(float),
-        inventory=test.It.to_numpy(float),
-        training_demand=train_demand,
-        tau=tau,
-        target=target,
-        replicates=100 if smoke else int(bootstrap["replicates"]),
-    )
-    inference = paired_moving_block_bootstrap(
-        **kwargs, block_days=int(bootstrap["block_days"]), seed=int(config["seed"])
-    )
-    robust = paired_moving_block_bootstrap(
-        **kwargs, block_days=int(bootstrap["robustness_block_days"]), seed=int(config["seed"]) + 1
-    )
-    pd.DataFrame(inference).to_csv(output / "paired_block_bootstrap_7d.csv", index=False)
-    pd.DataFrame(robust).to_csv(output / "paired_block_bootstrap_14d.csv", index=False)
+    train_demand = data.daily_split("train").D.to_numpy(float)
+    for role in EVALUATION_ROLES:
+        _write_role_outputs(output, role, daily[role], predictions[role], train_demand, config, smoke)
     save_json(output / "seed_runs.json", seed_records)
-
-    model_configs = _model_configs(config)
-    manifest = {
-        "complete": True,
-        "group": "iid-nine",
-        "methods": list(METHODS),
-        "primary_reference": REFERENCE,
-        "config_hash": config.get("_meta", {}).get("config_hash"),
-        "data_identity": data.identity,
-        "evaluation_period": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
-        "training_protocol": config["data"]["training_protocol"],
-        "hyperparameter_search": False,
-        "metrics": ["MeanCost", f"Coverage_{tau:g}", f"SL_{target:g}", "Pinball", "P_vs_SAA"],
-        "bootstrap": {
-            "type": "paired_moving_block",
-            "replicates": 100 if smoke else int(bootstrap["replicates"]),
-            "block_days": [int(bootstrap["block_days"]), int(bootstrap["robustness_block_days"])],
-        },
-        "model_configs": {
-            method: {"path": str(path), "sha256": sha256(path)} for method, path in model_configs.items()
-        },
-        "artifacts": {
-            str(path.relative_to(output)): sha256(path)
-            for path in output.rglob("*")
-            if path.is_file() and path.name != "manifest.json"
-        },
-    }
-    save_json(output / "manifest.json", manifest)
+    _write_manifest(output, config, data, smoke)
     return output
 
 
-__all__ = ["METHODS", "REFERENCE", "run_iid_nine"]
+__all__ = ["METHODS", "PROTOCOL_VERSION", "REFERENCE", "run_iid_nine"]
