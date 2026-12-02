@@ -41,11 +41,10 @@ EXPECTED_COMPARISON = (
     "DAT",
     "MDCEV-PTO",
     "SAA",
-    "NB",
+    "NN-PTO",
     "wSAA",
     "LQR",
-    "GBQR",
-    "DeepQR",
+    "NN-QR",
     "DeepSets-ETO",
     "DAT-Scratch",
 )

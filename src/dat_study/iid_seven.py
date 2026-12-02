@@ -1,9 +1,10 @@
-"""Frozen nine-method fits with full 2019 validation and 2020 test evaluation."""
+"""Frozen seven-method fits with full 2019 validation and 2020 test evaluation."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -30,30 +31,27 @@ from .registry import backend as model_backend
 from .runtime import cpu_state, prepare_fit
 
 
-PROTOCOL_VERSION = "iid_nine_dual_eval_v2"
+PROTOCOL_VERSION = "iid_seven_dual_eval_v2"
 EVALUATION_ROLES = ("validation", "test")
 METHODS = (
     "L-PTO",
-    "GB-PTO",
-    "Deep-PTO",
+    "NN-PTO",
     "Set-PTO",
     "LQR",
-    "GBQR",
-    "DeepQR",
+    "NN-QR",
     "Set-QR",
     "DAT",
 )
 BACKENDS = {
     "L-PTO": "L-PTO",
-    "GB-PTO": "GB-PTO",
-    "Deep-PTO": "Deep-PTO",
+    "NN-PTO": "NN-PTO",
     "Set-PTO": "Set-PTO",
     "LQR": "LQR",
-    "GBQR": "GBQR",
-    "DeepQR": "DeepQR",
+    "NN-QR": "NN-QR",
     "Set-QR": "Set-QR",
 }
-STOCHASTIC_METHODS = frozenset(("Deep-PTO", "Set-PTO", "DeepQR", "Set-QR", "DAT"))
+STOCHASTIC_METHODS = frozenset(("NN-PTO", "Set-PTO", "NN-QR", "Set-QR", "DAT"))
+LEGACY_LABELS = {"NN-PTO": "Deep-PTO", "NN-QR": "DeepQR"}
 REFERENCE = "DAT"
 
 
@@ -85,7 +83,7 @@ class _EvaluationView:
 
 def _method_seeds(method: str, config) -> list[int]:
     if method not in METHODS:
-        raise ValueError(f"Unknown IID-nine method: {method}")
+        raise ValueError(f"Unknown IID-seven method: {method}")
     if method in STOCHASTIC_METHODS:
         seeds = [int(seed) for seed in config["dat"]["seeds"]]
         if not seeds or len(seeds) != len(set(seeds)):
@@ -228,10 +226,11 @@ def _prediction_frame(daily, predictions, config):
     return pd.DataFrame(columns)
 
 
-def _predictions_from_frame(frame, config):
+def _predictions_from_frame(frame, config, *, legacy=False):
     result = {}
     for method in METHODS:
-        columns = [f"{method}__seed_{seed}" for seed in _method_seeds(method, config)]
+        source = LEGACY_LABELS.get(method, method) if legacy else method
+        columns = [f"{source}__seed_{seed}" for seed in _method_seeds(method, config)]
         if not set(columns) <= set(frame):
             raise ValueError(f"Saved predictions are incomplete for {method}")
         result[method] = frame[columns].to_numpy(float).T
@@ -307,7 +306,7 @@ def _write_plan(output, config, smoke):
         output / "plan.json",
         {
             "protocol_version": PROTOCOL_VERSION,
-            "group": "iid-nine",
+            "group": "iid-seven",
             "cells": _plan(config),
             "reference": REFERENCE,
             "training_window": [str(config["data"]["train_start"]), str(config["data"]["train_end"])],
@@ -333,7 +332,7 @@ def _write_manifest(output, config, data, smoke):
         {
             "complete": True,
             "protocol_version": PROTOCOL_VERSION,
-            "group": "iid-nine",
+            "group": "iid-seven",
             "methods": list(METHODS),
             "primary_reference": REFERENCE,
             "config_hash": config.get("_meta", {}).get("config_hash"),
@@ -364,35 +363,36 @@ def _write_manifest(output, config, data, smoke):
     )
 
 
-def _remove_legacy_outputs(output):
-    for name in (
-        "daily_quantiles.csv",
-        "seed_metrics.csv",
-        "summary.csv",
-        "paired_block_bootstrap_7d.csv",
-        "paired_block_bootstrap_14d.csv",
-    ):
-        path = output / name
-        if path.is_file():
-            path.unlink()
+def _upgrade_prior_output(output, config, data, smoke):
+    """Filter the prior nine-method artifacts into the renamed seven-method protocol."""
 
+    predictions = {}
+    for role in EVALUATION_ROLES:
+        frame = pd.read_csv(output / f"{role}_daily_quantiles.csv", parse_dates=["decision_day"])
+        daily = data.daily_split(role).reset_index(drop=True)
+        if not frame.decision_day.equals(daily.decision_day.reset_index(drop=True)):
+            raise ValueError(f"Prior {role} predictions do not align with the frozen fold")
+        predictions[role] = _predictions_from_frame(frame, config, legacy=True)
 
-def _upgrade_test_only_output(output, config, data, smoke):
-    """Replay trusted local artifacts to add validation without refitting."""
-
-    legacy = pd.read_csv(output / "daily_quantiles.csv", parse_dates=["decision_day"])
-    test = data.daily_split("test").reset_index(drop=True)
-    if not legacy.decision_day.equals(test.decision_day.reset_index(drop=True)):
-        raise ValueError("Legacy test predictions do not align with the frozen 2020 fold")
-    predictions = {"test": _predictions_from_frame(legacy, config), "validation": {}}
-    for cell in _plan(config):
-        values = []
-        for seed in cell["seeds"]:
-            artifact_path = output / "fits" / cell["label"] / str(seed) / "artifact.pt"
-            artifact = torch.load(artifact_path, map_location="cpu", weights_only=False)
-            values.append(_artifact_prediction(cell, artifact, config, data, seed, smoke, "validation"))
-        predictions["validation"][cell["label"]] = np.vstack(values)
-
+    fits = output / "fits"
+    for method, legacy in LEGACY_LABELS.items():
+        source, target = fits / legacy, fits / method
+        if source.is_dir() and not target.exists():
+            source.rename(target)
+    for path in fits.iterdir():
+        if path.is_dir() and path.name not in METHODS:
+            shutil.rmtree(path)
+    seed_runs_path = output / "seed_runs.json"
+    if seed_runs_path.is_file():
+        reverse = {legacy: method for method, legacy in LEGACY_LABELS.items()}
+        rows = json.loads(seed_runs_path.read_text(encoding="utf-8"))
+        cleaned = []
+        for row in rows:
+            selected = dict(row)
+            selected["method"] = reverse.get(selected["method"], selected["method"])
+            if selected["method"] in METHODS:
+                cleaned.append(selected)
+        save_json(seed_runs_path, cleaned)
     train_demand = data.daily_split("train").D.to_numpy(float)
     for role in EVALUATION_ROLES:
         _write_role_outputs(
@@ -404,20 +404,35 @@ def _upgrade_test_only_output(output, config, data, smoke):
             config,
             smoke,
         )
-    _remove_legacy_outputs(output)
     _write_plan(output, config, smoke)
     _write_manifest(output, config, data, smoke)
     return output
 
 
-def run_iid_nine(config, smoke: bool = False) -> Path:
+def _refresh_current_output(output, config, data, smoke):
+    """Refresh metadata after a public method rename without changing predictions."""
+
+    train_demand = data.daily_split("train").D.to_numpy(float)
+    for role in EVALUATION_ROLES:
+        frame = pd.read_csv(output / f"{role}_daily_quantiles.csv", parse_dates=["decision_day"])
+        daily = data.daily_split(role).reset_index(drop=True)
+        if not frame.decision_day.equals(daily.decision_day.reset_index(drop=True)):
+            raise ValueError(f"Saved {role} predictions do not align with the frozen fold")
+        predictions = _predictions_from_frame(frame, config)
+        _write_role_outputs(output, role, daily, predictions, train_demand, config, smoke)
+    _write_plan(output, config, smoke)
+    _write_manifest(output, config, data, smoke)
+    return output
+
+
+def run_iid_seven(config, smoke: bool = False) -> Path:
     """Fit once on 2013--2018 and evaluate fully on both 2019 and 2020."""
 
     if bool(smoke) != _is_smoke_runtime(config):
-        raise ValueError("Smoke IID-nine runs must use the isolated smoke output namespace")
+        raise ValueError("Smoke IID-seven runs must use the isolated smoke output namespace")
     data = FoldData(_path(config["data"]["processed_root"]) / config["data"]["fold"])
     _validate_real_fold(config, data)
-    output = _path(config["output"]["root"]) / "real" / "iid-nine"
+    output = _path(config["output"]["root"]) / "real" / "iid-seven"
     if output.exists():
         manifest_path = output / "manifest.json"
         if manifest_path.is_file():
@@ -427,9 +442,17 @@ def run_iid_nine(config, smoke: bool = False) -> Path:
             )
             if compatible and existing.get("protocol_version") == PROTOCOL_VERSION:
                 return output
-            if compatible and (output / "daily_quantiles.csv").is_file():
-                return _upgrade_test_only_output(output, config, data, smoke)
-        raise ValueError(f"Incomplete or incompatible IID-nine output exists: {output}")
+            if compatible and existing.get("protocol_version") == "iid_seven_dual_eval_v1":
+                return _refresh_current_output(output, config, data, smoke)
+            prior = (
+                existing.get("complete")
+                and existing.get("protocol_version") == "iid_nine_dual_eval_v2"
+                and existing.get("data_identity") == data.identity
+                and all((output / f"{role}_daily_quantiles.csv").is_file() for role in EVALUATION_ROLES)
+            )
+            if prior:
+                return _upgrade_prior_output(output, config, data, smoke)
+        raise ValueError(f"Incomplete or incompatible IID-seven output exists: {output}")
     output.mkdir(parents=True)
     _write_plan(output, config, smoke)
 
@@ -476,4 +499,4 @@ def run_iid_nine(config, smoke: bool = False) -> Path:
     return output
 
 
-__all__ = ["METHODS", "PROTOCOL_VERSION", "REFERENCE", "run_iid_nine"]
+__all__ = ["METHODS", "PROTOCOL_VERSION", "REFERENCE", "run_iid_seven"]

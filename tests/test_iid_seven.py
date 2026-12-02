@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from dat_study import iid_nine
+from dat_study import iid_seven
 
 
 class _FakeData:
@@ -38,13 +38,13 @@ class _FakeData:
 
 def _config(tmp_path):
     configs = {}
-    for method in iid_nine.METHODS:
+    for method in iid_seven.METHODS:
         path = tmp_path / f"{method}.yaml"
         path.write_text(f"method: {method}\n", encoding="utf-8")
         configs[method] = str(path)
     return {
         "seed": 101,
-        "_meta": {"config_hash": "nine-hash"},
+        "_meta": {"config_hash": "seven-hash"},
         "data": {
             "processed_root": str(tmp_path / "private"),
             "fold": "fold",
@@ -63,27 +63,27 @@ def _config(tmp_path):
     }, configs
 
 
-def test_iid_nine_seed_and_plan_contract():
+def test_iid_seven_seed_and_plan_contract():
     config = {"seed": 7, "dat": {"seeds": [11, 12, 13, 14, 15]}}
-    for method in ("L-PTO", "GB-PTO", "LQR", "GBQR"):
-        assert iid_nine._method_seeds(method, config) == [7]
-    for method in ("Deep-PTO", "Set-PTO", "DeepQR", "Set-QR", "DAT"):
-        assert iid_nine._method_seeds(method, config) == [11, 12, 13, 14, 15]
-    plan = iid_nine._plan(config)
-    assert [cell["label"] for cell in plan] == list(iid_nine.METHODS)
+    for method in ("L-PTO", "LQR"):
+        assert iid_seven._method_seeds(method, config) == [7]
+    for method in ("NN-PTO", "Set-PTO", "NN-QR", "Set-QR", "DAT"):
+        assert iid_seven._method_seeds(method, config) == [11, 12, 13, 14, 15]
+    plan = iid_seven._plan(config)
+    assert [cell["label"] for cell in plan] == list(iid_seven.METHODS)
     dat = plan[-1]
     assert dat["kind"] == "DAT" and dat["transfer_mode"] == "scratch"
 
 
-def test_run_iid_nine_writes_validation_and_test_outputs(tmp_path, monkeypatch):
+def test_run_iid_seven_writes_validation_and_test_outputs(tmp_path, monkeypatch):
     data = _FakeData()
     config, configs = _config(tmp_path)
-    method_offsets = {method: index / 10 for index, method in enumerate(iid_nine.METHODS)}
+    method_offsets = {method: index / 10 for index, method in enumerate(iid_seven.METHODS)}
 
-    monkeypatch.setattr(iid_nine, "FoldData", lambda _path: data)
-    monkeypatch.setattr(iid_nine, "_validate_real_fold", lambda _config, _data: None)
+    monkeypatch.setattr(iid_seven, "FoldData", lambda _path: data)
+    monkeypatch.setattr(iid_seven, "_validate_real_fold", lambda _config, _data: None)
     monkeypatch.setattr(
-        iid_nine,
+        iid_seven,
         "_model_configs",
         lambda _config: {method: Path(path) for method, path in configs.items()},
     )
@@ -98,27 +98,27 @@ def test_run_iid_nine_writes_validation_and_test_outputs(tmp_path, monkeypatch):
         base = np.linspace(12.0, 16.0, len(data.daily_split(role)))
         return base + method_offsets[cell["label"]] + (seed % 10) / 100
 
-    monkeypatch.setattr(iid_nine, "_fit_cell", fake_fit)
-    monkeypatch.setattr(iid_nine, "_fit_dat_final_checkpoint", fake_fit)
-    monkeypatch.setattr(iid_nine, "_artifact_prediction", fake_replay)
-    output = iid_nine.run_iid_nine(config)
+    monkeypatch.setattr(iid_seven, "_fit_cell", fake_fit)
+    monkeypatch.setattr(iid_seven, "_fit_dat_final_checkpoint", fake_fit)
+    monkeypatch.setattr(iid_seven, "_artifact_prediction", fake_replay)
+    output = iid_seven.run_iid_seven(config)
 
     for role, days in (("validation", 18), ("test", 20)):
         summary = pd.read_csv(output / f"{role}_summary.csv")
-        assert summary.method.tolist() == list(iid_nine.METHODS)
+        assert summary.method.tolist() == list(iid_seven.METHODS)
         assert summary.evaluation_role.eq(role).all()
         assert summary.evaluation_days.eq(days).all()
         seeds = summary.set_index("method").seeds.to_dict()
-        assert seeds["L-PTO"] == seeds["GB-PTO"] == seeds["LQR"] == seeds["GBQR"] == 1
-        assert seeds["Deep-PTO"] == seeds["Set-PTO"] == seeds["DeepQR"] == seeds["Set-QR"] == seeds["DAT"] == 2
+        assert seeds["L-PTO"] == seeds["LQR"] == 1
+        assert seeds["NN-PTO"] == seeds["Set-PTO"] == seeds["NN-QR"] == seeds["Set-QR"] == seeds["DAT"] == 2
         assert (output / f"{role}_daily_quantiles.csv").is_file()
         assert (output / f"{role}_paired_block_bootstrap_7d.csv").is_file()
         assert (output / f"{role}_paired_block_bootstrap_14d.csv").is_file()
     assert not (output / "summary.csv").exists()
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["complete"] is True
-    assert manifest["protocol_version"] == iid_nine.PROTOCOL_VERSION
+    assert manifest["protocol_version"] == iid_seven.PROTOCOL_VERSION
     assert manifest["primary_reference"] == "DAT"
-    assert manifest["methods"] == list(iid_nine.METHODS)
+    assert manifest["methods"] == list(iid_seven.METHODS)
     assert manifest["evaluation_roles"] == ["validation", "test"]
     assert manifest["hyperparameter_search"] is False

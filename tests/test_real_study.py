@@ -23,7 +23,7 @@ def test_frozen_p1_p2_p3_plans_are_executable():
     assert [cell["label"] for cell in p1] == config["groups"]["comparison"]
     assert next(cell for cell in p1 if cell["label"] == "DAT")["transfer_mode"] == "lora"
     assert next(cell for cell in p1 if cell["label"] == "MDCEV-PTO")["kind"] == "MDCEV-PTO"
-    assert next(cell for cell in p1 if cell["label"] == "NB")["backend"] == "NB"
+    assert next(cell for cell in p1 if cell["label"] == "NN-PTO")["backend"] == "NN-PTO"
     assert next(cell for cell in p1 if cell["label"] == "DeepSets-ETO")["backend"] == "Set-ETO"
     assert next(cell for cell in p2 if cell["label"] == "DAT")["transfer_mode"] == "lora"
     assert next(cell for cell in p2 if cell["label"] == "No-State-Patient")["ablation"] == "no_day_query"

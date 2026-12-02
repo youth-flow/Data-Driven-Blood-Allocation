@@ -10,16 +10,22 @@ METHODS = (
     "Set-PTO",
     "DAT",
     "LQR",
-    "GBQR",
     "DeepQR",
+    "NN-QR",
     "Set-QR",
     "NB",
     "PTO",
     "Deep-PTO",
+    "NN-PTO",
     "L-PTO",
-    "GB-PTO",
 )
-METHOD_ALIASES = {"NB": "PTO", "Deep-PTO": "PTO", "Set-ETO": "Set-PTO"}
+METHOD_ALIASES = {
+    "NB": "PTO",
+    "Deep-PTO": "PTO",
+    "NN-PTO": "PTO",
+    "NN-QR": "DeepQR",
+    "Set-ETO": "Set-PTO",
+}
 FOLDS = ("study2019_2020",)
 
 
@@ -72,11 +78,9 @@ def smoke_config(config):
         config["training"].update(epochs=1, batch_size=8, patience=1)
     if "wsaa" in config:
         config["wsaa"]["n_estimators"] = 8
-    for section in ("lqr", "gbqr"):
+    for section in ("lqr",):
         if section in config and "grid" in config[section]:
             config[section]["grid"] = {k: v[:1] for k, v in config[section]["grid"].items()}
-    if "gbqr" in config:
-        config["gbqr"]["grid"]["max_iter"] = [5]
     if "wsaa" in config and "grid" in config["wsaa"]:
         config["wsaa"]["grid"] = {k: v[:1] for k, v in config["wsaa"]["grid"].items()}
     if "set_eto" in config and "distributions" in config["set_eto"]:

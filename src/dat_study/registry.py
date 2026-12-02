@@ -11,14 +11,14 @@ PACKAGES = {
     "Set-ETO": "set_eto",
     "Set-PTO": "set_eto",
     "LQR": "lqr_experiment",
-    "GBQR": "gbqr_experiment",
     "DeepQR": "deep_qr",
+    "NN-QR": "deep_qr",
     "Set-QR": "set_qr",
     "NB": "nb_experiment",
     "PTO": "nb_experiment",
     "Deep-PTO": "nb_experiment",
+    "NN-PTO": "nb_experiment",
     "L-PTO": "l_pto",
-    "GB-PTO": "gb_pto",
 }
 
 MODEL_PATHS = {
@@ -28,14 +28,14 @@ MODEL_PATHS = {
     "Set-ETO": "ETO/Set-ETO",
     "Set-PTO": "ETO/Set-ETO",
     "LQR": "QR/LQR",
-    "GBQR": "QR/GBQR",
     "DeepQR": "QR/DeepQR",
+    "NN-QR": "QR/DeepQR",
     "Set-QR": "QR/SetQR",
     "NB": "QR/NB",
     "PTO": "QR/NB",
     "Deep-PTO": "QR/NB",
+    "NN-PTO": "QR/NB",
     "L-PTO": "PTO/L-PTO",
-    "GB-PTO": "PTO/GB-PTO",
 }
 
 

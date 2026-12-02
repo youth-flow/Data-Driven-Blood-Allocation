@@ -30,12 +30,12 @@ MODEL_DIRS = (
     "ETO/Flat-ETO",
     "ETO/Set-ETO",
     "QR/LQR",
-    "QR/GBQR",
+    "QR/GBQR",  # Removed active model; retained only for full-history auditing.
     "QR/DeepQR",
     "QR/SetQR",
     "QR/NB",
     "PTO/L-PTO",
-    "PTO/GB-PTO",
+    "PTO/GB-PTO",  # Removed active model; retained only for full-history auditing.
 )
 ROOT_FILES |= {"ETO/README.md", "SAA/README.md", "QR/README.md"}
 PREFIXES += tuple(f"{model}/{part}/" for model in MODEL_DIRS for part in ("src", "tests", "configs", "scripts"))
