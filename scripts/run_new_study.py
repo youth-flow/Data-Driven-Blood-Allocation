@@ -31,6 +31,26 @@ def _json(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
 
 
+def _calibration_trees_compatible(left: Any, right: Any) -> bool:
+    """Compare repeated deterministic fits without requiring bitwise-identical floats."""
+
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        return left.keys() == right.keys() and all(
+            _calibration_trees_compatible(left[key], right[key]) for key in left
+        )
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            _calibration_trees_compatible(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, int) or isinstance(right, int):
+        return left == right
+    if isinstance(left, float) and isinstance(right, float):
+        return math.isclose(left, right, rel_tol=1e-4, abs_tol=5e-6)
+    return left == right
+
+
 def _runtime_config(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     """Keep every smoke artifact physically separate from formal outputs."""
     selected = deepcopy(config)
@@ -42,10 +62,14 @@ def _runtime_config(config: Mapping[str, Any], args: argparse.Namespace) -> dict
     selected["mech"].update(
         calibration_artifact=str(artifacts / "mech_calibration.json"),
         mdcev_artifact=str(artifacts / Path(selected["mech"]["mdcev_artifact"]).name),
-        synthetic_root=str(artifacts / "mech_pretraining"),
+    )
+    selected["ec_mope_pretraining"].update(
+        feature_calibration_artifact=str(artifacts / "ec_mope_feature_calibration.json"),
+        synthetic_root=str(artifacts / "ec_mope_pretraining"),
     )
     selected["dat"]["pretrained_checkpoints"] = {
-        variant: str(artifacts / Path(path).name) for variant, path in selected["dat"]["pretrained_checkpoints"].items()
+        mixture: {variant: str(artifacts / Path(path).name) for variant, path in paths.items()}
+        for mixture, paths in selected["dat"]["pretrained_checkpoints"].items()
     }
     return selected
 
@@ -70,8 +94,8 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
         "test_window": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
         "tau": float(config["decision"]["tau"]),
         "target_inventory": float(config["decision"]["target_inventory"]),
-        "synthetic_pretrain_days": int(config["mech"]["synthetic_pretrain_days"]),
-        "synthetic_diagnostic_days": int(config["mech"]["synthetic_diagnostic_days"]),
+        "synthetic_pretrain_days": int(config["ec_mope_pretraining"]["training_days"]),
+        "synthetic_diagnostic_days": int(config["ec_mope_pretraining"]["diagnostic_days"]),
         "dat_pretraining": dict(config["dat"]["pretraining"]),
         "dat_real_training": dict(config["dat"]["real_training"]),
         "lora": dict(config["transfer"]["lora"]),
@@ -86,7 +110,7 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
         )
     elif args.command == "bridge":
         common.update(
-            scope="synthetic_pretraining_bridge",
+            scope="ec_mope_synthetic_pretraining_bridge",
             stage=args.stage,
             mdcev_rank=int(config["mech"]["rank"]),
             gamma_intercept_mode=config["mech"]["gamma_intercept_mode"],
@@ -103,7 +127,13 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
             inventory_enters_phi=bool(config["mech"]["inventory_enters_phi"]),
             calibration=config["mech"]["calibration_artifact"],
             mdcev=config["mech"]["mdcev_artifact"],
-            synthetic_root=config["mech"]["synthetic_root"],
+            ec_mope_weights=config["ec_mope_pretraining"]["weights_artifact"],
+            ec_mope_experts=config["ec_mope_pretraining"]["expert_artifact_root"],
+            feature_calibration=config["ec_mope_pretraining"]["feature_calibration_artifact"],
+            synthetic_root=config["ec_mope_pretraining"]["synthetic_root"],
+            ec_mope_primary_variant=config["ec_mope_pretraining"]["primary_variant"],
+            ec_mope_robustness_variant=config["ec_mope_pretraining"]["robustness_variant"],
+            common_random_numbers=bool(config["ec_mope_pretraining"]["common_random_numbers"]),
             pretrained_checkpoints=config["dat"]["pretrained_checkpoints"],
             smoke=bool(args.smoke),
         )
@@ -186,14 +216,35 @@ def _run_theory(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
 
 def _bridge_calibrate(config: Mapping[str, Any]) -> Any:
     from axid_synthetic.mech_calibration import MECHCalibration
+    from dat_study.ec_mope_generator import ECMoPEFeatureCalibration, calibrate_ec_mope_features
 
-    output = Path(config["mech"]["calibration_artifact"])
-    if output.exists():
-        raise FileExistsError(f"Calibration artifact already exists: {output}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    fitted = MECHCalibration.fit(_processed_fold(config), train_end=config["data"]["train_end"])
-    fitted.save(output)
-    return {"stage": "calibrate", "output": str(output), "metadata": fitted.metadata}
+    mech_output = Path(config["mech"]["calibration_artifact"])
+    ec_output = Path(config["ec_mope_pretraining"]["feature_calibration_artifact"])
+    if mech_output.is_file():
+        mech_fitted = MECHCalibration.load(mech_output)
+    else:
+        mech_fitted = MECHCalibration.fit(
+            _processed_fold(config), train_end=config["data"]["train_end"]
+        )
+        mech_output.parent.mkdir(parents=True, exist_ok=True)
+        mech_fitted.save(mech_output)
+    if ec_output.is_file():
+        ec_fitted = ECMoPEFeatureCalibration.load(ec_output)
+    else:
+        calibrate_ec_mope_features(
+            _processed_fold(config), ec_output, train_end=config["data"]["train_end"]
+        )
+        ec_fitted = ECMoPEFeatureCalibration.load(ec_output)
+    if not _calibration_trees_compatible(ec_fitted.base.to_dict(), mech_fitted.to_dict()):
+        raise ValueError("MECH and EC-MoPE feature calibrations do not share the frozen training fit")
+    return {
+        "stage": "calibrate",
+        "mech_output": str(mech_output),
+        "ec_mope_feature_output": str(ec_output),
+        "mech_calibration_fingerprint": mech_fitted.fingerprint(),
+        "ec_mope_calibration_fingerprint": ec_fitted.fingerprint(),
+        "metadata": mech_fitted.metadata,
+    }
 
 
 def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
@@ -304,28 +355,32 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
 
 
 def _bridge_generate(config: Mapping[str, Any], smoke: bool) -> Any:
-    from axid_synthetic.generator_mech import MECHDGP
-    from axid_synthetic.linear_mdcev import LinearMDCEVFit
-    from axid_synthetic.mech_calibration import MECHCalibration
+    from dat_study.ec_mope_generator import generate_ec_mope_compact
 
-    output = Path(config["mech"]["synthetic_root"])
+    section = config["ec_mope_pretraining"]
+    output = Path(section["synthetic_root"])
     if output.exists():
         raise FileExistsError(f"Synthetic output already exists: {output}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    n_train = 32 if smoke else int(config["mech"]["synthetic_pretrain_days"])
-    n_test = 8 if smoke else int(config["mech"]["synthetic_diagnostic_days"])
-    generated = MECHDGP(
-        MECHCalibration.load(config["mech"]["calibration_artifact"]),
-        LinearMDCEVFit.load(config["mech"]["mdcev_artifact"]),
-    ).generate_compact(
+    n_train = 32 if smoke else int(section["training_days"])
+    n_test = 8 if smoke else int(section["diagnostic_days"])
+    generated = generate_ec_mope_compact(
+        config,
         output,
         n_train=n_train,
         n_test=n_test,
-        train_seed=int(config["mech"]["seed"]),
-        test_seed=int(config["mech"]["seed"]) + 1,
-        chunk_days=64 if smoke else 2048,
+        train_seed=int(section["feature_seed"]),
+        test_seed=int(section["diagnostic_seed"]),
+        chunk_days=int(section["chunk_days"]),
+        expert_batch=int(section["expert_batch_size"]),
+        device="auto",
     )
-    return {"stage": "generate", "output": str(generated), "n_train": n_train, "n_test": n_test}
+    return {
+        "stage": "generate",
+        "generator": "EC-MoPE",
+        "output": str(generated),
+        "n_train": n_train,
+        "n_test": n_test,
+    }
 
 
 def _real_study_function(name: str):
@@ -378,7 +433,7 @@ def _parser() -> argparse.ArgumentParser:
     theory.add_argument("--run", default="main", help="Output bundle name below outputs/new/theory")
     theory.add_argument("--smoke", action="store_true")
 
-    bridge = commands.add_parser("bridge", help="Build the MECH-DGP synthetic-pretraining bridge")
+    bridge = commands.add_parser("bridge", help="Build the EC-MoPE synthetic-pretraining bridge")
     bridge.add_argument("--stage", choices=BRIDGE_STAGES, required=True)
     bridge.add_argument("--smoke", action="store_true")
 

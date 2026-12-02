@@ -27,6 +27,7 @@ TOP_LEVEL_KEYS = {
     "decision",
     "theory",
     "mech",
+    "ec_mope_pretraining",
     "dat",
     "transfer",
     "groups",
@@ -276,9 +277,6 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
             "patient_allocation_cap",
             "calibration_artifact",
             "mdcev_artifact",
-            "synthetic_root",
-            "synthetic_pretrain_days",
-            "synthetic_diagnostic_days",
             "conditional_draws",
             "conditional_chunk_paths",
             "seed",
@@ -286,8 +284,8 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         },
         "mech",
     )
-    if mech["role"] != "synthetic_pretraining_only":
-        raise NewStudyConfigError("MECH-DGP may only be used as the synthetic-pretraining bridge")
+    if mech["role"] != "structured_pto_baseline":
+        raise NewStudyConfigError("MECH-DGP is retained only as the structured MDCEV-PTO baseline")
     if mech["outside_good"] != "linear":
         raise NewStudyConfigError("The hospital MECH model requires a linear outside good")
     selection = _mapping(mech["selection"], "mech.selection")
@@ -359,8 +357,6 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     mdcev_path = Path(str(mech["mdcev_artifact"]))
     if mdcev_path.name != EXPECTED_MDCEV_ARTIFACT_NAME:
         raise NewStudyConfigError("MDCEV artifact must identify the frozen train2013_2018 rank0/gamma64 model")
-    if (int(mech["synthetic_pretrain_days"]), int(mech["synthetic_diagnostic_days"])) != (262144, 4096):
-        raise NewStudyConfigError("MECH pretraining uses 262144 training days and 4096 diagnostic days")
     if int(mech["conditional_draws"]) != 2048 or int(mech["conditional_chunk_paths"]) != 256:
         raise NewStudyConfigError("MDCEV-PTO Monte Carlo is frozen at 2048 draws in chunks of 256 paths")
     mech_fit = _mapping(mech["fit"], "mech.fit")
@@ -387,6 +383,49 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     if any(float(mech_fit[key]) != value for key, value in expected_mech_fit.items()):
         raise NewStudyConfigError("MDCEV optimizer differs from the frozen two-stage refinement profile")
 
+    ec_mope = _mapping(config["ec_mope_pretraining"], "ec_mope_pretraining")
+    _require(
+        ec_mope,
+        {
+            "role",
+            "weights_artifact",
+            "expert_artifact_root",
+            "feature_calibration_artifact",
+            "synthetic_root",
+            "training_days",
+            "diagnostic_days",
+            "feature_seed",
+            "diagnostic_seed",
+            "chunk_days",
+            "expert_batch_size",
+            "demand_unit",
+            "patient_count_upper",
+            "primary_variant",
+            "robustness_variant",
+            "common_random_numbers",
+        },
+        "ec_mope_pretraining",
+    )
+    if ec_mope["role"] != "synthetic_pretraining_only":
+        raise NewStudyConfigError("EC-MoPE is the sole synthetic-pretraining DGP")
+    if (int(ec_mope["training_days"]), int(ec_mope["diagnostic_days"])) != (262144, 4096):
+        raise NewStudyConfigError("EC-MoPE pretraining uses 262144 training days and 4096 diagnostic days")
+    if (
+        int(ec_mope["feature_seed"]) != 2026111401
+        or int(ec_mope["diagnostic_seed"]) != 2026111402
+        or int(ec_mope["chunk_days"]) != 2048
+        or int(ec_mope["expert_batch_size"]) != 512
+        or not math.isclose(float(ec_mope["demand_unit"]), 0.5, rel_tol=0.0, abs_tol=1e-12)
+        or int(ec_mope["patient_count_upper"]) != 136
+    ):
+        raise NewStudyConfigError("EC-MoPE generation budget or empirical support differs from the frozen design")
+    if (
+        ec_mope["primary_variant"] != "EC-MoPE-MLE"
+        or ec_mope["robustness_variant"] != "EC-MoPE-EW"
+        or ec_mope["common_random_numbers"] is not True
+    ):
+        raise NewStudyConfigError("EC-MoPE requires MLE primary weights and an equal-weight CRN robustness variant")
+
     dat = _mapping(config["dat"], "dat")
     _require(
         dat,
@@ -402,18 +441,40 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         "warmup_steps",
         "warmup_start_lr",
         "weight_decay",
+        "precision",
+        "num_workers",
+        "threads",
+        "prefetch_factor",
+        "pin_memory",
+        "persistent_workers",
+        "bucket_by_length",
+        "early_stopping",
+        "deterministic",
+        "use_tf32",
+        "compile",
     }
     _require(pretraining, optimizer_keys, "dat.pretraining")
     expected_pretraining = {
         "steps": 4096,
-        "batch_size": 128,
+        "batch_size": 512,
         "learning_rate": 0.001,
         "minimum_lr": 0.0001,
         "warmup_steps": 256,
         "warmup_start_lr": 0.00001,
         "weight_decay": 0.0001,
+        "precision": "fp32",
+        "num_workers": 4,
+        "threads": 6,
+        "prefetch_factor": 4,
+        "pin_memory": True,
+        "persistent_workers": True,
+        "bucket_by_length": True,
+        "early_stopping": False,
+        "deterministic": True,
+        "use_tf32": False,
+        "compile": False,
     }
-    if any(float(pretraining[key]) != value for key, value in expected_pretraining.items()):
+    if any(pretraining[key] != value for key, value in expected_pretraining.items()):
         raise NewStudyConfigError("DAT pretraining optimizer differs from the frozen 4096-step profile")
     real_training = _mapping(dat["real_training"], "dat.real_training")
     _require(
@@ -442,8 +503,12 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         raise NewStudyConfigError("DAT seeds must be integers")
     checkpoints = _mapping(dat["pretrained_checkpoints"], "dat.pretrained_checkpoints")
     expected_variants = {"full", "no_self_attention", "no_day_query", "mean_pool", "sum_pool"}
-    if set(checkpoints) != expected_variants:
-        raise NewStudyConfigError("DAT requires one matched pretraining checkpoint for every P2 structure")
+    if set(checkpoints) != {"EC-MoPE-MLE", "EC-MoPE-EW"}:
+        raise NewStudyConfigError("DAT pretraining checkpoints must contain the MLE and equal-weight EC-MoPE variants")
+    mle_checkpoints = _mapping(checkpoints["EC-MoPE-MLE"], "dat.pretrained_checkpoints.EC-MoPE-MLE")
+    ew_checkpoints = _mapping(checkpoints["EC-MoPE-EW"], "dat.pretrained_checkpoints.EC-MoPE-EW")
+    if set(mle_checkpoints) != expected_variants or set(ew_checkpoints) != {"full"}:
+        raise NewStudyConfigError("EC-MoPE-MLE requires five P2 structures and EC-MoPE-EW requires full DAT only")
 
     transfer = _mapping(config["transfer"], "transfer")
     _require(transfer, {"primary_mode", "lora", "full_finetune_ablation", "synthetic_only_ablation"}, "transfer")
@@ -514,7 +579,10 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         ("data", "processed_root"),
         ("mech", "calibration_artifact"),
         ("mech", "mdcev_artifact"),
-        ("mech", "synthetic_root"),
+        ("ec_mope_pretraining", "weights_artifact"),
+        ("ec_mope_pretraining", "expert_artifact_root"),
+        ("ec_mope_pretraining", "feature_calibration_artifact"),
+        ("ec_mope_pretraining", "synthetic_root"),
         ("dat", "config"),
         ("output", "root"),
         ("output", "artifact_dir"),
@@ -528,8 +596,11 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     if digest != str(config["dat"]["config_sha256"]):
         raise NewStudyConfigError("DAT architecture config hash mismatch")
     config["dat"]["pretrained_checkpoints"] = {
-        variant: _path_within_repo(path, f"dat.pretrained_checkpoints.{variant}", root)
-        for variant, path in config["dat"]["pretrained_checkpoints"].items()
+        mixture: {
+            variant: _path_within_repo(path, f"dat.pretrained_checkpoints.{mixture}.{variant}", root)
+            for variant, path in paths.items()
+        }
+        for mixture, paths in config["dat"]["pretrained_checkpoints"].items()
     }
     config["_meta"] = {
         "repo_root": str(root),

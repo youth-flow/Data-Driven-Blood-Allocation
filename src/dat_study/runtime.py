@@ -14,6 +14,9 @@ def seed_everything(seed):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
     torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(True)
     # Keep the same attention implementation across training and evaluation.

@@ -27,7 +27,11 @@ class FoldData:
     def __init__(self, directory):
         self.directory = Path(directory).resolve()
         self.schema = read_json(self.directory / "data_feature_schema.json")
-        if self.schema.get("schema_version") not in {"morning_t_v1", "synthetic_mech_dgp_v1"}:
+        if self.schema.get("schema_version") not in {
+            "morning_t_v1",
+            "synthetic_mech_dgp_v1",
+            "synthetic_ec_mope_v1",
+        }:
             raise ValueError("Unsupported data contract")
         manifest = read_json(self.directory / "manifest.json")
         if not manifest.get("complete"):
@@ -40,7 +44,8 @@ class FoldData:
         self.state = read_json(self.directory / "preprocessing_state.json")
         self.inventory_position = "end"
         if (
-            self.schema.get("schema_version") != "synthetic_mech_dgp_v1"
+            self.schema.get("schema_version")
+            not in {"synthetic_mech_dgp_v1", "synthetic_ec_mope_v1"}
             and self.state["feature_fit_end"] != self.split["train_end"]
         ):
             raise ValueError("Feature fitting and training boundary mismatch")
@@ -143,7 +148,7 @@ class FoldData:
             self.daily = pd.DataFrame({name: archive[name] for name in archive.files})
             archive.close()
             if "split" not in self.daily:
-                raise ValueError("Compact MECH-DGP arrays omit the split field")
+                raise ValueError("Compact synthetic arrays omit the split field")
             if np.issubdtype(self.daily["split"].dtype, np.number):
                 self.daily["split"] = self.daily["split"].map({0: "train", 1: self.eval_role})
             self.daily["_compact_index"] = np.arange(len(self.daily), dtype=np.int64)
@@ -165,7 +170,7 @@ class FoldData:
                 or self._compact_offsets.shape != (len(self.daily) + 1,)
                 or int(self._compact_offsets[-1]) != len(self._compact_patients)
             ):
-                raise ValueError("Invalid compact MECH-DGP patient arrays")
+                raise ValueError("Invalid compact synthetic patient arrays")
             self.orders = None
         elif integer_days:
             self.daily = pd.read_csv(self.directory / "daily_features.csv")
@@ -237,7 +242,7 @@ class FoldData:
         if self.orders is None:
             patients, labels, offsets, days = self.patient_arrays(split)
             if len(patients) > 1_000_000:
-                raise RuntimeError("Compact MECH-DGP rows must be consumed through patient_arrays, not a DataFrame")
+                raise RuntimeError("Compact synthetic rows must be consumed through patient_arrays, not a DataFrame")
             counts = np.diff(offsets)
             return pd.DataFrame(
                 {

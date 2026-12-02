@@ -10,6 +10,7 @@ from copy import deepcopy
 from math import ceil
 from pathlib import Path
 import json
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -269,7 +270,20 @@ def _dat_config(config, data, seed, cell, *, pretraining=False):
         int(schedule["batch_size"]),
     )
     training = selected["training"]
-    for key in ("learning_rate", "minimum_lr", "warmup_steps", "warmup_start_lr", "weight_decay"):
+    for key in (
+        "learning_rate",
+        "minimum_lr",
+        "warmup_steps",
+        "warmup_start_lr",
+        "weight_decay",
+        "gradient_clip",
+        "threads",
+        "num_workers",
+        "prefetch_factor",
+        "pin_memory",
+        "persistent_workers",
+        "bucket_by_length",
+    ):
         if key in schedule:
             training[key] = schedule[key]
     if not pretraining:
@@ -282,39 +296,169 @@ def _dat_config(config, data, seed, cell, *, pretraining=False):
     return selected
 
 
+EC_MOPE_TARGETS = {
+    "EC-MoPE-MLE": ("D_mle", "oracle_q_mle"),
+    "EC-MoPE-EW": ("D_ew", "oracle_q_ew"),
+}
+
+
+def _pretraining_sidecar_mismatches(saved, expected):
+    """Return provenance fields that make a saved pretraining fit unsafe to reuse."""
+
+    return sorted(key for key, value in expected.items() if saved.get(key) != value)
+
+
+def _ec_mope_generation_provenance(config, synthetic=None):
+    spec = config["ec_mope_pretraining"]
+    root = _path(spec["synthetic_root"])
+    generation_path = root / "generation.json"
+    if not generation_path.is_file():
+        raise FileNotFoundError("Run bridge --stage generate for EC-MoPE first")
+    weights_path = _path(spec["weights_artifact"])
+    calibration_path = _path(spec["feature_calibration_artifact"])
+    if not weights_path.is_file() or not calibration_path.is_file():
+        raise FileNotFoundError("EC-MoPE weights and feature calibration artifacts are required")
+    generation = json.loads(generation_path.read_text(encoding="utf-8"))
+    smoke = _is_smoke_runtime(config)
+    expected = {
+        "protocol_version": "ec_mope_dgp_v1",
+        "n_train": 32 if smoke else int(spec["training_days"]),
+        "n_test": 8 if smoke else int(spec["diagnostic_days"]),
+        "feature_seed": int(spec["feature_seed"]),
+        "diagnostic_seed": int(spec["diagnostic_seed"]),
+        "chunk_days": int(spec["chunk_days"]),
+        "expert_batch_size": int(spec["expert_batch_size"]),
+        "patient_count_upper": int(spec["patient_count_upper"]),
+        "common_random_numbers": True,
+        "variants": [spec["primary_variant"], spec["robustness_variant"]],
+        "weights_artifact_sha256": sha256(weights_path),
+        "feature_calibration_sha256": sha256(calibration_path),
+        "patient_dimension": int(config["data"]["patient_dim"]),
+        "day_dimension": int(config["data"]["operational_day_dim"])
+        + int(config["data"]["inventory_dim"]),
+    }
+    mismatches = [key for key, value in expected.items() if generation.get(key) != value]
+    if not np.isclose(
+        float(generation.get("demand_unit", np.nan)), float(spec["demand_unit"]), rtol=0.0, atol=1e-12
+    ):
+        mismatches.append("demand_unit")
+    if mismatches:
+        raise ValueError(f"EC-MoPE generation provenance mismatch: {sorted(set(mismatches))}")
+    if synthetic is not None:
+        required = {"D", "D_mle", "D_ew", "oracle_q_mle", "oracle_q_ew"}
+        if synthetic.schema.get("schema_version") != "synthetic_ec_mope_v1" or not required <= set(
+            synthetic.daily.columns
+        ):
+            raise ValueError("DAT pretraining requires the EC-MoPE dual-label compact fold")
+    return {
+        "synthetic_root": str(root),
+        "synthetic_generation_sha256": sha256(generation_path),
+        "weights_artifact": str(weights_path),
+        "weights_artifact_sha256": sha256(weights_path),
+        "feature_calibration_artifact": str(calibration_path),
+        "feature_calibration_sha256": sha256(calibration_path),
+        "common_random_numbers": True,
+    }
+
+
+def _select_ec_mope_target(synthetic, pretraining_variant):
+    try:
+        target_col, oracle_col = EC_MOPE_TARGETS[pretraining_variant]
+    except KeyError as exc:
+        raise ValueError(f"Unknown EC-MoPE pretraining variant: {pretraining_variant}") from exc
+    if target_col not in synthetic.daily or oracle_col not in synthetic.daily:
+        raise ValueError(f"EC-MoPE fold omits {target_col} or {oracle_col}")
+    target = synthetic.daily[target_col].to_numpy(float)
+    if not np.isfinite(target).all() or (target < 0).any() or not np.allclose(
+        target / 0.5, np.rint(target / 0.5), rtol=0.0, atol=1e-6
+    ):
+        raise ValueError("EC-MoPE targets must be finite nonnegative half-unit quantities")
+    synthetic.daily["D"] = target
+    return target_col, oracle_col
+
+
+def _pretraining_diagnostics(prediction, synthetic, target_col, oracle_col, tau, upper):
+    values = np.asarray(prediction, dtype=float)
+    if values.shape != (len(synthetic.daily_split("eval")), 1) or not np.isfinite(values).all():
+        raise ValueError("DAT produced invalid EC-MoPE diagnostic predictions")
+    q = values[:, 0]
+    evaluation = synthetic.daily_split("eval")
+    demand = evaluation[target_col].to_numpy(float)
+    residual = demand - q
+    pinball = np.maximum(tau * residual, (tau - 1.0) * residual)
+    training_demand = synthetic.daily_split("train")[target_col].to_numpy(float)
+    baseline_q = higher_quantile(training_demand, tau)
+    baseline_residual = demand - baseline_q
+    baseline_pinball = np.maximum(tau * baseline_residual, (tau - 1.0) * baseline_residual)
+    result = {
+        "diagnostic_days": int(len(demand)),
+        "pinball": float(pinball.mean()),
+        "coverage": float((demand <= q).mean()),
+        "unconditional_quantile": float(baseline_q),
+        "unconditional_pinball": float(baseline_pinball.mean()),
+        "pinball_gain_over_unconditional": float(baseline_pinball.mean() - pinball.mean()),
+        "prediction_mean": float(q.mean()),
+        "prediction_min": float(q.min()),
+        "prediction_max": float(q.max()),
+        "lower_boundary_share": float(np.isclose(q, 0.0, rtol=0.0, atol=1e-6).mean()),
+        "upper_boundary_share": float(np.isclose(q, upper, rtol=0.0, atol=1e-6).mean()),
+        "output_upper_bound": float(upper),
+    }
+    oracle = evaluation[oracle_col].to_numpy(float)
+    if np.isfinite(oracle).all():
+        oracle_residual = demand - oracle
+        oracle_pinball = np.maximum(tau * oracle_residual, (tau - 1.0) * oracle_residual)
+        result.update(
+            oracle_pinball=float(oracle_pinball.mean()),
+            excess_pinball_over_oracle=float(pinball.mean() - oracle_pinball.mean()),
+            oracle_coverage=float((demand <= oracle).mean()),
+            oracle_quantile_mean=float(oracle.mean()),
+            oracle_quantile_max=float(oracle.max()),
+            oracle_below_output_upper=bool((oracle < upper).all()),
+        )
+    return result
+
+
+def _atomic_torch_save(value, output):
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=output.parent, prefix=f".{output.name}.", suffix=".tmp", delete=False
+    ) as handle:
+        temporary = Path(handle.name)
+    try:
+        torch.save(value, temporary)
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _transfer_settings(config, cell):
     mode = cell["transfer_mode"]
     settings = {"mode": mode}
     if mode != "scratch":
         variant = cell.get("ablation", "full")
-        checkpoint = _path(config["dat"]["pretrained_checkpoints"][variant])
+        primary = config["ec_mope_pretraining"]["primary_variant"]
+        checkpoint = _path(config["dat"]["pretrained_checkpoints"][primary][variant])
         if not checkpoint.is_file():
             raise FileNotFoundError("Run bridge --stage pretrain first")
         sidecar = checkpoint.with_suffix(checkpoint.suffix + ".json")
         if not sidecar.is_file():
             raise ValueError(f"Pretraining checkpoint has no provenance sidecar: {checkpoint}")
         provenance = json.loads(sidecar.read_text(encoding="utf-8"))
-        mdcev = _mdcev_provenance(config)
+        generation = _ec_mope_generation_provenance(config)
         expected_steps = 2 if _is_smoke_runtime(config) else int(config["dat"]["pretraining"]["steps"])
         if not (
             provenance.get("complete")
-            and provenance.get("variant") == variant
+            and provenance.get("structure") == variant
+            and provenance.get("pretraining_variant") == primary
             and provenance.get("config_hash") == config.get("_meta", {}).get("config_hash")
             and bool(provenance.get("smoke")) == _is_smoke_runtime(config)
             and int(provenance.get("optimizer_steps", -1)) == expected_steps
             and provenance.get("checkpoint_sha256") == sha256(checkpoint)
-            and provenance.get("mdcev_artifact_sha256") == mdcev["mdcev_artifact_sha256"]
-            and provenance.get("gamma_intercept_mode") == mdcev["gamma_intercept_mode"]
-            and provenance.get("gamma_intercept_source") == mdcev["gamma_intercept_source"]
-            and np.isclose(float(provenance.get("gamma_intercept_anchor", np.nan)), mdcev["gamma_intercept_anchor"])
-            and int(provenance.get("mdcev_rank", -1)) == mdcev["mdcev_rank"]
-            and provenance.get("selection_metric") == mdcev["selection_metric"]
-            and provenance.get("selection_period") == mdcev["selection_period"]
-            and provenance.get("error_scale") == mdcev["error_scale"]
-            and provenance.get("gumbel_scale_mode") == mdcev["gumbel_scale_mode"]
-            and np.isclose(float(provenance.get("gumbel_scale", np.nan)), mdcev["gumbel_scale"])
-            and provenance.get("day_shock_scale_mode") == mdcev["day_shock_scale_mode"]
-            and np.isclose(float(provenance.get("day_shock_scale", np.nan)), mdcev["day_shock_scale"])
+            and provenance.get("synthetic_generation_sha256") == generation["synthetic_generation_sha256"]
+            and provenance.get("weights_artifact_sha256") == generation["weights_artifact_sha256"]
+            and provenance.get("feature_calibration_sha256") == generation["feature_calibration_sha256"]
         ):
             raise ValueError(f"Pretraining checkpoint provenance mismatch: {checkpoint}")
         settings.update(checkpoint=checkpoint, strict=True)
@@ -327,85 +471,91 @@ def _transfer_settings(config, cell):
 
 
 def run_bridge_pretrain(config, smoke=False):
-    """Pretrain each P2 structure on the same MECH-DGP optimizer budget."""
+    """Pretrain matched DAT structures on the EC-MoPE MLE and EW labels."""
     if bool(smoke) != _is_smoke_runtime(config):
         raise ValueError("Smoke pretraining must use the isolated smoke output namespace")
-    synthetic = FoldData(_path(config["mech"]["synthetic_root"]))
-    if synthetic.schema.get("schema_version") != "synthetic_mech_dgp_v1":
-        raise ValueError("DAT pretraining accepts only a MECH-DGP fold")
-    expected_train = 32 if smoke else int(config["mech"]["synthetic_pretrain_days"])
-    expected_eval = 8 if smoke else int(config["mech"]["synthetic_diagnostic_days"])
+    spec = config["ec_mope_pretraining"]
+    synthetic = FoldData(_path(spec["synthetic_root"]))
+    expected_train = 32 if smoke else int(spec["training_days"])
+    expected_eval = 8 if smoke else int(spec["diagnostic_days"])
     if len(synthetic.daily_split("train")) != expected_train or len(synthetic.daily_split("eval")) != expected_eval:
-        raise ValueError("MECH-DGP pretraining fold has unexpected train/diagnostic day counts")
-    generation = json.loads((synthetic.directory / "generation.json").read_text(encoding="utf-8"))
-    mdcev = _mdcev_provenance(config)
-    if not (
-        int(generation.get("n_train", -1)) == expected_train
-        and int(generation.get("n_test", -1)) == expected_eval
-        and int(generation.get("mdcev_rank", -1)) == mdcev["mdcev_rank"]
-        and int(generation.get("phi_day_dim", -1)) == mdcev["phi_day_dimension"]
-        and generation.get("inventory_enters_phi") is False
-        and generation.get("outside_good") == "linear"
-        and generation.get("hospital_target_inventory") is None
-        and generation.get("patient_allocation_cap") is None
-        and int(generation.get("patient_dimension", -1)) == int(config["data"]["patient_dim"])
-        and int(generation.get("day_dimension", -1))
-        == int(config["data"]["operational_day_dim"]) + int(config["data"]["inventory_dim"])
-        and generation.get("gamma_intercept_mode") == mdcev["gamma_intercept_mode"]
-        and np.isclose(float(generation.get("gamma_intercept_anchor", np.nan)), mdcev["gamma_intercept_anchor"])
-        and np.isclose(float(generation.get("gumbel_scale", np.nan)), mdcev["gumbel_scale"])
-        and generation.get("gumbel_scale_mode") == mdcev["gumbel_scale_mode"]
-        and generation.get("day_shock_scale_mode") == mdcev["day_shock_scale_mode"]
-        and np.isclose(float(generation.get("day_shock_scale", np.nan)), mdcev["day_shock_scale"])
-        and int(generation.get("gauss_hermite_nodes", -1)) == mdcev["gauss_hermite_nodes"]
-        and generation.get("calibration_fingerprint") == mdcev["calibration_fingerprint"]
-    ):
-        raise ValueError("MECH-DGP generation provenance differs from the frozen pretraining contract")
+        raise ValueError("EC-MoPE pretraining fold has unexpected train/diagnostic day counts")
+    generation = _ec_mope_generation_provenance(config, synthetic)
     from datransformer.trainer import fit_predict as fit_dat
 
-    outputs = {variant: _path(path) for variant, path in config["dat"]["pretrained_checkpoints"].items()}
-    existing = [str(path) for path in outputs.values() if path.exists()]
-    if existing:
-        raise ValueError(f"Pretraining checkpoints exist; refusing to overwrite: {existing}")
     tau = _single_tau_target(config)[0]
     fits = {}
-    for variant, output in outputs.items():
-        selected = _dat_config(
-            config,
-            synthetic,
-            int(config["seed"]),
-            {"ablation": variant, "information": "full"},
-            pretraining=True,
-        )
-        if smoke:
-            selected["training"].update(max_steps=2, epochs=1)
-        prediction, result, artifact = fit_dat(synthetic, selected)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(artifact, output)
-        fits[variant] = {
-            "checkpoint": str(output),
-            "checkpoint_sha256": sha256(output),
-            "optimizer_steps": int(result["scalar_fits"][str(tau)]["optimizer_steps"]),
-            "diagnostic_days": int(len(prediction)),
-        }
-        save_json(
-            output.with_suffix(output.suffix + ".json"),
-            {
+    for pretraining_variant, variant_outputs in config["dat"]["pretrained_checkpoints"].items():
+        target_col, oracle_col = _select_ec_mope_target(synthetic, pretraining_variant)
+        for structure, path in variant_outputs.items():
+            output = _path(path)
+            sidecar = output.with_suffix(output.suffix + ".json")
+            fit_key = f"{pretraining_variant}/{structure}"
+            if output.exists() or sidecar.exists():
+                if not output.is_file() or not sidecar.is_file():
+                    raise ValueError(f"Incomplete pretraining checkpoint pair: {output}")
+                saved = json.loads(sidecar.read_text(encoding="utf-8"))
+                expected_steps = 2 if smoke else int(config["dat"]["pretraining"]["steps"])
+                expected_sidecar = {
+                    "complete": True,
+                    "pretraining_variant": pretraining_variant,
+                    "structure": structure,
+                    "target_column": target_col,
+                    "oracle_column": oracle_col,
+                    "config_hash": config.get("_meta", {}).get("config_hash"),
+                    "data_identity": synthetic.identity,
+                    "optimizer_steps": expected_steps,
+                    "checkpoint_sha256": sha256(output),
+                    "synthetic_generation_sha256": generation["synthetic_generation_sha256"],
+                    "weights_artifact_sha256": generation["weights_artifact_sha256"],
+                    "feature_calibration_sha256": generation["feature_calibration_sha256"],
+                }
+                mismatches = _pretraining_sidecar_mismatches(saved, expected_sidecar)
+                if mismatches:
+                    raise ValueError(
+                        f"Existing pretraining artifact is incompatible ({', '.join(mismatches)}): {output}"
+                    )
+                fits[fit_key] = saved
+                continue
+            selected = _dat_config(
+                config,
+                synthetic,
+                int(config["seed"]),
+                {"ablation": structure, "information": "full"},
+                pretraining=True,
+            )
+            if smoke:
+                selected["training"].update(max_steps=2, epochs=2)
+            prediction, result, artifact = fit_dat(synthetic, selected)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_torch_save(artifact, output)
+            upper = float(selected["model"]["head"]["output_upper_bound"])
+            diagnostics = _pretraining_diagnostics(
+                prediction, synthetic, target_col, oracle_col, tau, upper
+            )
+            fit = {
                 "complete": True,
-                "variant": variant,
+                "pretraining_variant": pretraining_variant,
+                "structure": structure,
+                "target_column": target_col,
+                "oracle_column": oracle_col,
                 "smoke": bool(smoke),
                 "config_hash": config.get("_meta", {}).get("config_hash"),
                 "data_identity": synthetic.identity,
-                **mdcev,
-                **fits[variant],
-            },
-        )
+                **generation,
+                "checkpoint": str(output),
+                "checkpoint_sha256": sha256(output),
+                "optimizer_steps": int(result["scalar_fits"][str(tau)]["optimizer_steps"]),
+                "diagnostics": diagnostics,
+            }
+            save_json(sidecar, fit)
+            fits[fit_key] = fit
     return {
         "complete": True,
-        "role": "matched MECH-DGP synthetic pretraining",
+        "role": "matched EC-MoPE synthetic pretraining",
         "config_hash": config.get("_meta", {}).get("config_hash"),
         "data_identity": synthetic.identity,
-        **mdcev,
+        **generation,
         "fits": fits,
         "smoke": bool(smoke),
     }

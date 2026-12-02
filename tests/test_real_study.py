@@ -150,6 +150,71 @@ def test_real_fold_requires_independent_validation_and_test_periods():
         real_study._validate_real_fold(config, data)
 
 
+def test_ec_mope_target_selection_and_pretraining_diagnostics():
+    daily = pd.DataFrame(
+        {
+            "split": ["train", "train", "test", "test"],
+            "D": [0.0, 0.0, 0.0, 0.0],
+            "D_mle": [8.0, 12.0, 10.0, 14.0],
+            "D_ew": [7.5, 11.5, 9.5, 13.5],
+            "oracle_q_mle": [15.0, 15.0, 12.0, 16.0],
+            "oracle_q_ew": [14.5, 14.5, 11.5, 15.5],
+        }
+    )
+
+    class Synthetic:
+        def __init__(self):
+            self.daily = daily.copy()
+
+        def daily_split(self, split):
+            role = "test" if split == "eval" else split
+            return self.daily.loc[self.daily["split"].eq(role)].copy()
+
+    synthetic = Synthetic()
+    target, oracle = real_study._select_ec_mope_target(synthetic, "EC-MoPE-MLE")
+    assert (target, oracle) == ("D_mle", "oracle_q_mle")
+    np.testing.assert_array_equal(synthetic.daily.D, synthetic.daily.D_mle)
+
+    diagnostics = real_study._pretraining_diagnostics(
+        np.array([[12.0], [13.0]]), synthetic, target, oracle, tau=0.9, upper=70.0
+    )
+    assert diagnostics["diagnostic_days"] == 2
+    assert diagnostics["coverage"] == 0.5
+    assert diagnostics["pinball"] == pytest.approx(0.55)
+    assert diagnostics["oracle_quantile_max"] == 16.0
+    assert diagnostics["oracle_below_output_upper"] is True
+    assert diagnostics["lower_boundary_share"] == 0.0
+    assert diagnostics["upper_boundary_share"] == 0.0
+
+
+def test_pretraining_sidecar_reuse_requires_full_data_and_teacher_identity():
+    expected = {
+        "complete": True,
+        "pretraining_variant": "EC-MoPE-MLE",
+        "structure": "full",
+        "target_column": "D_mle",
+        "oracle_column": "oracle_q_mle",
+        "config_hash": "config",
+        "data_identity": "fold",
+        "optimizer_steps": 4096,
+        "checkpoint_sha256": "checkpoint",
+        "synthetic_generation_sha256": "generation",
+        "weights_artifact_sha256": "weights",
+        "feature_calibration_sha256": "calibration",
+    }
+    assert real_study._pretraining_sidecar_mismatches(expected.copy(), expected) == []
+
+    for field in (
+        "data_identity",
+        "target_column",
+        "weights_artifact_sha256",
+        "feature_calibration_sha256",
+    ):
+        saved = expected.copy()
+        saved[field] = "different"
+        assert real_study._pretraining_sidecar_mismatches(saved, expected) == [field]
+
+
 def test_paired_moving_block_bootstrap_preserves_day_pairing():
     days = 35
     demand = np.linspace(8, 20, days)

@@ -39,7 +39,7 @@ theory:
   test_states: 100000
 
 mech:
-  role: synthetic_pretraining_only
+  role: structured_pto_baseline
   outside_good: linear
   rank: 0
   gamma_intercept_mode: fixed_validation_selected_anchor
@@ -64,9 +64,6 @@ mech:
   patient_allocation_cap: null
   calibration_artifact: outputs/new/artifacts/mech_calibration_train2013_2018.json
   mdcev_artifact: outputs/new/artifacts/mech_mdcev_train2013_2018_rank0_gamma64_sigma_mle_gh61.npz
-  synthetic_root: outputs/new/artifacts/mech_pretraining_train2013_2018
-  synthetic_pretrain_days: 262144
-  synthetic_diagnostic_days: 4096
   conditional_draws: 2048
   conditional_chunk_paths: 256
   seed: 2026111401
@@ -78,23 +75,55 @@ mech:
     learning_rate: 0.015
     gradient_tolerance: 0.0001
 
+ec_mope_pretraining:
+  role: synthetic_pretraining_only
+  weights_artifact: outputs/new/real/ec-mope/weights.json
+  expert_artifact_root: outputs/new/real/iid-seven
+  feature_calibration_artifact: outputs/new/artifacts/ec_mope_feature_calibration_train2013_2018.json
+  synthetic_root: outputs/new/artifacts/ec_mope_pretraining_train2013_2018
+  training_days: 262144
+  diagnostic_days: 4096
+  feature_seed: 2026111401
+  diagnostic_seed: 2026111402
+  chunk_days: 2048
+  expert_batch_size: 512
+  demand_unit: 0.5
+  patient_count_upper: 136
+  primary_variant: EC-MoPE-MLE
+  robustness_variant: EC-MoPE-EW
+  common_random_numbers: true
+
 dat:
   config: DAT/configs/main.yaml
   config_sha256: 3aac736f3c35b221e082b3c51619db025dce2f4ed2661dab2b5fafa3f1a1dba9
   pretrained_checkpoints:
-    full: outputs/new/artifacts/dat_mech_pretrained_train2013_2018_full.pt
-    no_self_attention: outputs/new/artifacts/dat_mech_pretrained_train2013_2018_no_self_attention.pt
-    no_day_query: outputs/new/artifacts/dat_mech_pretrained_train2013_2018_no_day_query.pt
-    mean_pool: outputs/new/artifacts/dat_mech_pretrained_train2013_2018_mean_pool.pt
-    sum_pool: outputs/new/artifacts/dat_mech_pretrained_train2013_2018_sum_pool.pt
+    EC-MoPE-MLE:
+      full: outputs/new/artifacts/dat_ec_mope_mle_pretrained_train2013_2018_full.pt
+      no_self_attention: outputs/new/artifacts/dat_ec_mope_mle_pretrained_train2013_2018_no_self_attention.pt
+      no_day_query: outputs/new/artifacts/dat_ec_mope_mle_pretrained_train2013_2018_no_day_query.pt
+      mean_pool: outputs/new/artifacts/dat_ec_mope_mle_pretrained_train2013_2018_mean_pool.pt
+      sum_pool: outputs/new/artifacts/dat_ec_mope_mle_pretrained_train2013_2018_sum_pool.pt
+    EC-MoPE-EW:
+      full: outputs/new/artifacts/dat_ec_mope_ew_pretrained_train2013_2018_full.pt
   pretraining:
     steps: 4096
-    batch_size: 128
+    batch_size: 512
     learning_rate: 0.001
     minimum_lr: 0.0001
     warmup_steps: 256
     warmup_start_lr: 0.00001
     weight_decay: 0.0001
+    precision: fp32
+    num_workers: 4
+    threads: 6
+    prefetch_factor: 4
+    pin_memory: true
+    persistent_workers: true
+    bucket_by_length: true
+    early_stopping: false
+    deterministic: true
+    use_tf32: false
+    compile: false
   real_training:
     steps: 800
     batch_size: 64
