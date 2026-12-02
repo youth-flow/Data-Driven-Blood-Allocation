@@ -15,8 +15,11 @@ METHODS = (
     "Set-QR",
     "NB",
     "PTO",
+    "Deep-PTO",
+    "L-PTO",
+    "GB-PTO",
 )
-METHOD_ALIASES = {"NB": "PTO", "Set-ETO": "Set-PTO"}
+METHOD_ALIASES = {"NB": "PTO", "Deep-PTO": "PTO", "Set-ETO": "Set-PTO"}
 FOLDS = ("study2019_2020",)
 
 

@@ -16,6 +16,9 @@ PACKAGES = {
     "Set-QR": "set_qr",
     "NB": "nb_experiment",
     "PTO": "nb_experiment",
+    "Deep-PTO": "nb_experiment",
+    "L-PTO": "l_pto",
+    "GB-PTO": "gb_pto",
 }
 
 MODEL_PATHS = {
@@ -30,6 +33,9 @@ MODEL_PATHS = {
     "Set-QR": "QR/SetQR",
     "NB": "QR/NB",
     "PTO": "QR/NB",
+    "Deep-PTO": "QR/NB",
+    "L-PTO": "PTO/L-PTO",
+    "GB-PTO": "PTO/GB-PTO",
 }
 
 
