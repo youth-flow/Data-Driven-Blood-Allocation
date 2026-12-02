@@ -398,7 +398,24 @@ def _run_bridge(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
         return _bridge_fit_mdcev(config, args.smoke)
     if args.stage == "generate":
         return _bridge_generate(config, args.smoke)
-    return _real_study_function("run_bridge_pretrain")(config, smoke=args.smoke)
+    if args.stage == "pretrain":
+        return _real_study_function("run_bridge_pretrain")(config, smoke=args.smoke)
+    from dat_study.synthetic_performance import run_synthetic_mle_performance
+
+    skipped = ("LQR",) if bool(getattr(args, "skip_lqr", False)) else ()
+    output = run_synthetic_mle_performance(config, smoke=args.smoke, skip_methods=skipped)
+    executed = [
+        method
+        for method in ["L-PTO", "NN-PTO", "Set-PTO", "LQR", "NN-QR", "Set-QR", "DAT"]
+        if method not in skipped
+    ]
+    return {
+        "stage": "performance",
+        "dgp": "EC-MoPE-MLE",
+        "output": str(output),
+        "methods": ["SAA", *executed, "Oracle"],
+        "skipped_methods": list(skipped),
+    }
 
 
 def dispatch(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
@@ -436,6 +453,11 @@ def _parser() -> argparse.ArgumentParser:
     bridge = commands.add_parser("bridge", help="Build the EC-MoPE synthetic-pretraining bridge")
     bridge.add_argument("--stage", choices=BRIDGE_STAGES, required=True)
     bridge.add_argument("--smoke", action="store_true")
+    bridge.add_argument(
+        "--skip-lqr",
+        action="store_true",
+        help="Omit synthetic LQR from an explicitly reduced diagnostic run",
+    )
 
     real = commands.add_parser("real", help="Run real-data fits and held-out P1/P2/P3 experiments")
     real.add_argument(

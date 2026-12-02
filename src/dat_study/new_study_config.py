@@ -36,7 +36,7 @@ TOP_LEVEL_KEYS = {
 }
 REAL_GROUPS = ("comparison", "ablation", "information")
 GROUP_IDS = {"P1": "comparison", "P2": "ablation", "P3": "information"}
-BRIDGE_STAGES = ("calibrate", "fit-mdcev", "generate", "pretrain")
+BRIDGE_STAGES = ("calibrate", "fit-mdcev", "generate", "pretrain", "performance")
 REQUIRED_METRICS = {"MeanCost", "Coverage_0.9", "SL_280", "Pinball", "P_vs_SAA"}
 EXPECTED_COMPARISON = (
     "DAT",
