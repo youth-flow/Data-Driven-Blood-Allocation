@@ -162,6 +162,10 @@ def test_new_study_config_rejects_design_drift(mutate, message):
             ["real", "--group", "iid-seven"],
             {"command": "real", "protocols": ["IID-SEVEN-PLUS-MDCEV"]},
         ),
+        (
+            ["real", "--group", "pto-mix"],
+            {"command": "real", "protocols": ["PTO-MIX-TRAIN-MLE"]},
+        ),
         (["summarize", "--run", "paper"], {"command": "summarize", "run": "paper"}),
     ],
 )
