@@ -37,17 +37,15 @@ TOP_LEVEL_KEYS = {
 REAL_GROUPS = ("comparison", "ablation", "information")
 GROUP_IDS = {"P1": "comparison", "P2": "ablation", "P3": "information"}
 BRIDGE_STAGES = ("calibrate", "fit-mdcev", "generate", "pretrain", "performance")
-REQUIRED_METRICS = {"MeanCost", "Coverage_0.9", "SL_280", "Pinball", "P_vs_SAA"}
+REQUIRED_METRICS = {"MeanCost", "Coverage_0.9", "SL_280", "Pinball", "P"}
 EXPECTED_COMPARISON = (
-    "DAT",
-    "MDCEV-PTO",
-    "SAA",
+    "L-PTO",
     "NN-PTO",
-    "wSAA",
+    "Set-PTO",
     "LQR",
     "NN-QR",
-    "DeepSets-ETO",
-    "DAT-Scratch",
+    "Set-QR",
+    "DAT",
 )
 EXPECTED_ABLATION = (
     "DAT",
@@ -73,8 +71,8 @@ EXPECTED_LORA_TARGETS = (
     "cross_attention.in_proj_weight",
     "cross_attention.out_proj",
     "day_ffn.net.*",
-    "head",
 )
+EXPECTED_LORA_MODULES_TO_SAVE = ("head", "sa_norm", "query_norm", "memory_norm")
 
 
 class NewStudyConfigError(ValueError):
@@ -515,11 +513,16 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     if transfer["primary_mode"] != "lora":
         raise NewStudyConfigError("LoRA is the primary real-data transfer mode")
     lora = _mapping(transfer["lora"], "transfer.lora")
-    _require(lora, {"rank", "alpha", "target_modules"}, "transfer.lora")
+    _require(lora, {"rank", "alpha", "target_modules", "modules_to_save"}, "transfer.lora")
     if (int(lora["rank"]), float(lora["alpha"])) != (4, 8.0):
         raise NewStudyConfigError("DAT LoRA is frozen at rank=4 and alpha=8")
     if _unique_sequence(lora["target_modules"], "transfer.lora.target_modules") != EXPECTED_LORA_TARGETS:
         raise NewStudyConfigError("DAT LoRA target modules differ from the frozen design")
+    if (
+        _unique_sequence(lora["modules_to_save"], "transfer.lora.modules_to_save")
+        != EXPECTED_LORA_MODULES_TO_SAVE
+    ):
+        raise NewStudyConfigError("DAT LoRA full-rank calibration modules differ from the frozen design")
 
     groups = _mapping(config["groups"], "groups")
     _require(groups, {"comparison", "ablation", "information", "information_columns"}, "groups")
@@ -554,8 +557,14 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     )
     metrics = set(_unique_sequence(evaluation["metrics"], "evaluation.metrics"))
     forbidden = set(_unique_sequence(evaluation["forbidden_metrics"], "evaluation.forbidden_metrics"))
-    if metrics != REQUIRED_METRICS or "P_Oracle" not in forbidden or metrics & forbidden:
-        raise NewStudyConfigError("Evaluation metrics must include both service metrics and exclude P_Oracle")
+    if (
+        metrics != REQUIRED_METRICS
+        or not {"P_Oracle", "P_vs_SAA"} <= forbidden
+        or metrics & forbidden
+    ):
+        raise NewStudyConfigError(
+            "Evaluation metrics must use the SAA-to-perfect P and exclude obsolete ratios"
+        )
     bootstrap = _mapping(evaluation["bootstrap"], "evaluation.bootstrap")
     _require(bootstrap, {"type", "replicates", "block_days", "robustness_block_days"}, "evaluation.bootstrap")
     if (

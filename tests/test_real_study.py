@@ -22,12 +22,34 @@ def test_frozen_p1_p2_p3_plans_are_executable():
     p3 = experiment_plan(config, "information")
     assert [cell["label"] for cell in p1] == config["groups"]["comparison"]
     assert next(cell for cell in p1 if cell["label"] == "DAT")["transfer_mode"] == "lora"
-    assert next(cell for cell in p1 if cell["label"] == "MDCEV-PTO")["kind"] == "MDCEV-PTO"
+    assert next(cell for cell in p1 if cell["label"] == "L-PTO")["backend"] == "L-PTO"
     assert next(cell for cell in p1 if cell["label"] == "NN-PTO")["backend"] == "NN-PTO"
-    assert next(cell for cell in p1 if cell["label"] == "DeepSets-ETO")["backend"] == "Set-ETO"
+    assert next(cell for cell in p1 if cell["label"] == "NN-PTO")["transfer_mode"] == "full_finetune"
+    assert next(cell for cell in p1 if cell["label"] == "Set-PTO")["backend"] == "Set-PTO"
     assert next(cell for cell in p2 if cell["label"] == "DAT")["transfer_mode"] == "lora"
     assert next(cell for cell in p2 if cell["label"] == "No-State-Patient")["ablation"] == "no_day_query"
     assert [(cell["label"], cell["information"]) for cell in p3] == [(f"L{i}", f"L{i}") for i in range(4)]
+
+
+def test_real_models_share_mean_cost_validation_selection(tmp_path):
+    selected = {
+        "training": {"epochs": 1},
+        "taus": [0.5],
+        "targets": [1.0],
+        "data_root": "unused",
+        "output_root": "unused",
+    }
+    config = {
+        "decision": {"tau": 0.9, "target_inventory": 280.0},
+        "output": {"root": str(tmp_path / "output")},
+    }
+    data = SimpleNamespace(directory=tmp_path / "processed" / "fold")
+
+    resolved = real_study._common_model_config(selected, config, data, seed=17)
+
+    assert resolved["selection_metric"] == "MeanCost"
+    assert resolved["taus"] == [0.9]
+    assert resolved["targets"] == [280.0]
 
 
 def test_real_study_provenance_requires_linear_outside_and_inventory_free_phi(monkeypatch, tmp_path):
@@ -416,3 +438,94 @@ def test_iid_nb_uses_multiple_seeds_and_reports_saa_and_mdcev_contrasts(monkeypa
     source_manifest.write_text(json.dumps(incompatible), encoding="utf-8")
     with pytest.raises(ValueError, match="mdcev_rank"):
         real_study._reuse_frozen_iid_mdcev(config, FakeFold(), evaluation, provenance)
+
+
+def test_dat_full_runner_reuses_hashed_p1_reference_and_fits_only_full_ft(monkeypatch, tmp_path):
+    dates = pd.date_range("2020-01-01", periods=4)
+    train = pd.DataFrame(
+        {
+            "decision_day": pd.date_range("2018-12-20", periods=5),
+            "D": [4.0, 6.0, 8.0, 10.0, 12.0],
+            "It": [280.0] * 5,
+        }
+    )
+    evaluation = pd.DataFrame({"decision_day": dates, "D": [5.0, 9.0, 13.0, 7.0], "It": [280.0] * 4})
+
+    class FakeFold:
+        identity = "fake-fold"
+
+        def daily_split(self, split):
+            return train.copy() if split == "train" else evaluation.copy()
+
+    monkeypatch.setattr(real_study, "FoldData", lambda _: FakeFold())
+    monkeypatch.setattr(real_study, "_validate_real_fold", lambda *_: None)
+    fitted_cells = []
+
+    def fake_fit(cell, _config, _data, seed, _smoke):
+        fitted_cells.append((cell.copy(), seed))
+        return (
+            np.array([6.0, 10.0, 12.0, 8.0]) + (seed - 1) * 0.25,
+            {"optimizer_steps": 800, "epochs": 0, "transfer_mode": "full_finetune"},
+            None,
+        )
+
+    monkeypatch.setattr(real_study, "_fit_cell", fake_fit)
+    config = {
+        "seed": 1,
+        "_meta": {"config_hash": "dat-full-test"},
+        "data": {
+            "processed_root": str(tmp_path / "processed"),
+            "fold": "study2019_2020",
+            "test_start": "2020-01-01",
+            "test_end": "2020-11-30",
+            "training_protocol": "train_2013_2018_validate_2019_test_2020",
+        },
+        "decision": {"tau": 0.9, "target_inventory": 280.0},
+        "dat": {"seeds": [1, 2]},
+        "evaluation": {
+            "bootstrap": {"replicates": 20, "block_days": 2, "robustness_block_days": 3},
+        },
+        "output": {"root": str(tmp_path / "output")},
+    }
+    source = tmp_path / "output" / "real" / "P1-comparison"
+    source.mkdir(parents=True)
+    source_quantiles = source / "daily_quantiles.csv"
+    pd.DataFrame(
+        {
+            "decision_day": dates,
+            "DAT__seed_1": [6.5, 9.5, 12.5, 8.5],
+            "DAT__seed_2": [6.75, 9.75, 12.75, 8.75],
+        }
+    ).to_csv(source_quantiles, index=False)
+    source_manifest = source / "manifest.json"
+    source_manifest.write_text(
+        json.dumps(
+            {
+                "complete": True,
+                "group": "comparison",
+                "config_hash": "dat-full-test",
+                "data_identity": "fake-fold",
+                "evaluation_period": ["2020-01-01", "2020-11-30"],
+                "artifacts": {"daily_quantiles.csv": real_study.sha256(source_quantiles)},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    output = real_study.run_dat_full_ablation(config)
+
+    assert len(fitted_cells) == 2
+    assert all(cell["transfer_mode"] == "full_finetune" for cell, _seed in fitted_cells)
+    assert all(cell["label"] == "PT-Full-FT" for cell, _seed in fitted_cells)
+    summary = pd.read_csv(output / "summary.csv")
+    assert summary["method"].tolist() == ["DAT", "PT-Full-FT", "SAA", "PerfectForesight"]
+    assert (output / "paired_block_bootstrap_7d.csv").is_file()
+    assert (output / "paired_block_bootstrap_14d.csv").is_file()
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["group"] == "dat-full"
+    assert manifest["source_p1_manifest_sha256"] == real_study.sha256(source_manifest)
+    assert manifest["source_p1_daily_quantiles_sha256"] == real_study.sha256(source_quantiles)
+
+    source_quantiles.write_text("tampered", encoding="utf-8")
+    with pytest.raises(ValueError, match="manifest hash"):
+        real_study._reuse_p1_dat_reference(config, FakeFold(), evaluation)

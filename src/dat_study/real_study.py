@@ -25,6 +25,7 @@ from .training import fit_predict
 
 ROOT = Path(__file__).resolve().parents[2]
 GROUP_NAMES = {"comparison": "P1-comparison", "ablation": "P2-ablation", "information": "P3-information"}
+DAT_FULL_GROUP = "P2-dat-full"
 BASELINE_CONFIGS = {
     "SAA": "SAA/SAA/configs/main.yaml",
     "wSAA": "SAA/wSAA/configs/main.yaml",
@@ -52,6 +53,7 @@ STOCHASTIC_BASELINES = {
     "Set-ETO",
     "Set-PTO",
 }
+NEURAL_TRANSFER_BASELINES = frozenset(("NN-PTO", "Set-PTO", "NN-QR", "Set-QR"))
 
 
 def _path(value):
@@ -190,7 +192,10 @@ def _validate_real_fold(config, data):
 def _comparison_spec(label):
     canonical = {"DeepSets-ETO": "Set-ETO", "Set-Transformer-ETO": "DAT-Scratch"}.get(label, label)
     if canonical in BASELINE_CONFIGS:
-        return {"kind": "baseline", "backend": canonical}
+        cell = {"kind": "baseline", "backend": canonical}
+        if canonical in NEURAL_TRANSFER_BASELINES:
+            cell["transfer_mode"] = "full_finetune"
+        return cell
     if canonical == "MDCEV-PTO":
         return {"kind": "MDCEV-PTO"}
     if canonical == "DAT":
@@ -252,7 +257,7 @@ def _fixed_steps(model_config, steps, train_days, batch_size=None):
 def _common_model_config(selected, config, data, seed):
     tau, target = _single_tau_target(config)
     selected = deepcopy(selected)
-    selected.update(seed=int(seed), taus=[tau], targets=[target])
+    selected.update(seed=int(seed), taus=[tau], targets=[target], selection_metric="MeanCost")
     selected["data_root"] = str(data.directory.parent)
     selected["output_root"] = str(_path(config["output"]["root"]))
     if "loss" in selected:
@@ -433,40 +438,46 @@ def _atomic_torch_save(value, output):
         temporary.unlink(missing_ok=True)
 
 
-def _transfer_settings(config, cell):
+def _transfer_settings(config, cell, seed):
     mode = cell["transfer_mode"]
     settings = {"mode": mode}
     if mode != "scratch":
         variant = cell.get("ablation", "full")
         primary = config["ec_mope_pretraining"]["primary_variant"]
-        checkpoint = _path(config["dat"]["pretrained_checkpoints"][primary][variant])
-        if not checkpoint.is_file():
-            raise FileNotFoundError("Run bridge --stage pretrain first")
-        sidecar = checkpoint.with_suffix(checkpoint.suffix + ".json")
-        if not sidecar.is_file():
-            raise ValueError(f"Pretraining checkpoint has no provenance sidecar: {checkpoint}")
-        provenance = json.loads(sidecar.read_text(encoding="utf-8"))
-        generation = _ec_mope_generation_provenance(config)
-        expected_steps = 2 if _is_smoke_runtime(config) else int(config["dat"]["pretraining"]["steps"])
-        if not (
-            provenance.get("complete")
-            and provenance.get("structure") == variant
-            and provenance.get("pretraining_variant") == primary
-            and provenance.get("config_hash") == config.get("_meta", {}).get("config_hash")
-            and bool(provenance.get("smoke")) == _is_smoke_runtime(config)
-            and int(provenance.get("optimizer_steps", -1)) == expected_steps
-            and provenance.get("checkpoint_sha256") == sha256(checkpoint)
-            and provenance.get("synthetic_generation_sha256") == generation["synthetic_generation_sha256"]
-            and provenance.get("weights_artifact_sha256") == generation["weights_artifact_sha256"]
-            and provenance.get("feature_calibration_sha256") == generation["feature_calibration_sha256"]
-        ):
-            raise ValueError(f"Pretraining checkpoint provenance mismatch: {checkpoint}")
+        if primary == "EC-MoPE-MLE" and variant == "full" and not _is_smoke_runtime(config):
+            from .baseline_transfer import dat_synthetic_checkpoint
+
+            checkpoint = dat_synthetic_checkpoint(config, seed)
+        else:
+            checkpoint = _path(config["dat"]["pretrained_checkpoints"][primary][variant])
+            if not checkpoint.is_file():
+                raise FileNotFoundError("Run bridge --stage pretrain first")
+            sidecar = checkpoint.with_suffix(checkpoint.suffix + ".json")
+            if not sidecar.is_file():
+                raise ValueError(f"Pretraining checkpoint has no provenance sidecar: {checkpoint}")
+            provenance = json.loads(sidecar.read_text(encoding="utf-8"))
+            generation = _ec_mope_generation_provenance(config)
+            expected_steps = 2 if _is_smoke_runtime(config) else int(config["dat"]["pretraining"]["steps"])
+            if not (
+                provenance.get("complete")
+                and provenance.get("structure") == variant
+                and provenance.get("pretraining_variant") == primary
+                and bool(provenance.get("smoke")) == _is_smoke_runtime(config)
+                and int(provenance.get("optimizer_steps", -1)) == expected_steps
+                and provenance.get("checkpoint_sha256") == sha256(checkpoint)
+                and provenance.get("synthetic_generation_sha256") == generation["synthetic_generation_sha256"]
+                and provenance.get("weights_artifact_sha256") == generation["weights_artifact_sha256"]
+                and provenance.get("feature_calibration_sha256") == generation["feature_calibration_sha256"]
+            ):
+                raise ValueError(f"Pretraining checkpoint provenance mismatch: {checkpoint}")
         settings.update(checkpoint=checkpoint, strict=True)
     if mode == "lora":
         lora = config["transfer"]["lora"]
         settings.update(rank=int(lora["rank"]), alpha=float(lora["alpha"]))
         if lora.get("target_modules"):
             settings["target_modules"] = list(lora["target_modules"])
+        if lora.get("modules_to_save"):
+            settings["modules_to_save"] = list(lora["modules_to_save"])
     return settings
 
 
@@ -566,12 +577,30 @@ def _fit_cell(cell, config, data, seed, smoke):
         method = cell["backend"]
         selected = load_config(ROOT / BASELINE_CONFIGS[method])
         if method in STOCHASTIC_BASELINES:
+            schedule = config["dat"]["real_training"]
             selected = _fixed_steps(
                 selected,
                 2 if smoke else int(config["dat"]["real_training"]["steps"]),
                 len(data.daily_split("train")),
+                int(schedule["batch_size"]),
             )
+            if cell.get("transfer_mode") == "full_finetune":
+                for key in (
+                    "warmup_steps",
+                    "warmup_start_lr",
+                    "weight_decay",
+                    "gradient_clip",
+                ):
+                    if key in schedule:
+                        selected["training"][key] = schedule[key]
+                selected["training"].update(schedule["profiles"]["full_finetune"])
         selected = _common_model_config(selected, config, data, seed)
+        if cell.get("transfer_mode") == "full_finetune":
+            from .baseline_transfer import fit_transfer_predict, synthetic_checkpoint
+
+            checkpoint = synthetic_checkpoint(selected, method, seed)
+            prediction, result, artifact = fit_transfer_predict(method, data, selected, checkpoint)
+            return prediction[:, 0], result, artifact
         prediction, result, artifact = fit_predict(method, data, selected)
         return prediction[:, 0], result, artifact
     if cell["kind"] == "MDCEV-PTO":
@@ -605,7 +634,9 @@ def _fit_cell(cell, config, data, seed, smoke):
         selected["training"].update(max_steps=2, epochs=1)
     from datransformer.trainer import fit_transfer_predict
 
-    prediction, result, artifact = fit_transfer_predict(data, selected, _transfer_settings(config, cell))
+    prediction, result, artifact = fit_transfer_predict(
+        data, selected, _transfer_settings(config, cell, seed)
+    )
     return prediction[:, 0], result, artifact
 
 
@@ -672,81 +703,55 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         payload = {"values": np.vstack(values), "seeds": cell_seeds, "source": cell["label"]}
         predictions[cell["label"]] = payload
         cache[key] = payload
+    from .real_performance_metrics import evaluate_real_methods, paired_real_block_bootstrap
+
     arrays = {name: value["values"] for name, value in predictions.items()}
     daily = data.daily_split("test").reset_index(drop=True)
+    train_demand = data.daily_split("train").D.to_numpy()
+    tau, target = _single_tau_target(config)
+    evaluation = evaluate_real_methods(
+        arrays,
+        daily.D.to_numpy(),
+        daily.It.to_numpy(),
+        train_demand,
+        tau,
+        target,
+    )
+    evaluated_predictions = evaluation["predictions"]
     quantile_columns = {"decision_day": daily.decision_day}
     for method, payload in predictions.items():
         for index, seed in enumerate(payload["seeds"]):
             quantile_columns[f"{method}__seed_{seed}"] = payload["values"][index]
+    quantile_columns["SAA"] = evaluated_predictions["SAA"][0]
+    quantile_columns["PerfectForesight"] = evaluated_predictions["PerfectForesight"][0]
     pd.DataFrame(quantile_columns).to_csv(output / "daily_quantiles.csv", index=False)
-    tau, target = _single_tau_target(config)
-    seed_metrics = []
-    for method, payload in predictions.items():
-        for seed, values in zip(payload["seeds"], payload["values"]):
-            row = evaluate(
-                values[:, None],
-                daily.D.to_numpy(),
-                daily.It.to_numpy(),
-                data.daily_split("train").D.to_numpy(),
-                [tau],
-                [target],
-            )[0]
-            seed_metrics.append(
-                {
-                    "method": method,
-                    "seed": seed,
-                    "MeanCost": row["MeanCost"],
-                    f"Coverage_{tau:g}": row["coverage"],
-                    f"SL_{target:g}": row["SL_G"],
-                    "Pinball": row["pinball"],
-                    "P_vs_SAA": row["P"],
-                    "mean_allocation": row["mean_q"],
-                    "zero_allocation_share": row["binding_share"],
-                    "test_days": row["days"],
-                }
-            )
-    seed_frame = pd.DataFrame(seed_metrics)
-    seed_frame.to_csv(output / "seed_metrics.csv", index=False)
-    metric_columns = [
-        "MeanCost",
-        f"Coverage_{tau:g}",
-        f"SL_{target:g}",
-        "Pinball",
-        "P_vs_SAA",
-        "mean_allocation",
-        "zero_allocation_share",
+    seed_frame = evaluation["seed_metrics"].copy()
+    seed_lookup = {method: payload["seeds"] for method, payload in predictions.items()}
+    seed_frame["seed"] = [
+        seed_lookup[row.method][int(row.seed_index)] if row.method in seed_lookup else np.nan
+        for row in seed_frame.itertuples(index=False)
     ]
-    summary = []
-    for method, frame in seed_frame.groupby("method", sort=False):
-        row = {"method": method, "seeds": len(frame), "test_days": int(frame["test_days"].iloc[0])}
-        for metric in metric_columns:
-            row[metric] = float(frame[metric].mean())
-            row[f"{metric}_seed_sd"] = float(frame[metric].std(ddof=1)) if len(frame) > 1 else 0.0
-        summary.append(row)
-    pd.DataFrame(summary).to_csv(output / "summary.csv", index=False)
+    seed_frame.to_csv(output / "seed_metrics.csv", index=False)
+    evaluation["summary"].to_csv(output / "summary.csv", index=False)
     reference = {"comparison": config["evaluation"]["primary_reference"], "ablation": "DAT", "information": "L3"}[group]
     if reference not in arrays:
         raise ValueError(f"Primary reference {reference} is absent from {group}")
     bootstrap = config["evaluation"]["bootstrap"]
-    inference_arrays = {
-        method: values
-        for method, values in arrays.items()
-        if method == reference or predictions[method]["source"] == method
-    }
+    comparison_methods = [
+        method
+        for method in arrays
+        if method != reference and predictions[method]["source"] == method
+    ] + ["SAA", "PerfectForesight"]
     kwargs = dict(
-        predictions=inference_arrays,
+        evaluation=evaluation,
         reference=reference,
-        demand=daily.D.to_numpy(),
-        inventory=daily.It.to_numpy(),
-        training_demand=data.daily_split("train").D.to_numpy(),
-        tau=tau,
-        target=target,
+        comparison_methods=comparison_methods,
         replicates=100 if smoke else int(bootstrap["replicates"]),
     )
-    inference = paired_moving_block_bootstrap(
+    inference = paired_real_block_bootstrap(
         **kwargs, block_days=int(bootstrap["block_days"]), seed=int(config["seed"])
     )
-    robust = paired_moving_block_bootstrap(
+    robust = paired_real_block_bootstrap(
         **kwargs, block_days=int(bootstrap["robustness_block_days"]), seed=int(config["seed"]) + 1
     )
     pd.DataFrame(inference).to_csv(output / "paired_block_bootstrap_7d.csv", index=False)
@@ -758,14 +763,18 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         ):
             increments = []
             for lower, upper in (("L0", "L1"), ("L1", "L2"), ("L2", "L3")):
-                rows = paired_moving_block_bootstrap(
+                increment_evaluation = evaluate_real_methods(
                     {lower: arrays[lower], upper: arrays[upper]},
-                    lower,
                     daily.D.to_numpy(),
                     daily.It.to_numpy(),
-                    data.daily_split("train").D.to_numpy(),
+                    train_demand,
                     tau,
                     target,
+                )
+                rows = paired_real_block_bootstrap(
+                    increment_evaluation,
+                    lower,
+                    comparison_methods=[upper],
                     replicates=100 if smoke else int(bootstrap["replicates"]),
                     block_days=block_days,
                     seed=block_seed,
@@ -785,8 +794,13 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         "data_identity": data.identity,
         "evaluation_period": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
         "training_protocol": config["data"]["training_protocol"],
-        "metrics": ["MeanCost", f"Coverage_{tau:g}", f"SL_{target:g}", "Pinball", "P_vs_SAA"],
-        "forbidden_metrics": ["P_Oracle"],
+        "metrics": ["MeanCost", f"Coverage_{tau:g}", f"SL_{target:g}", "Pinball", "P"],
+        "benchmarks": {
+            "lower": "SAA",
+            "upper": "PerfectForesight",
+            "formula": "(C_SAA-C_method)/(C_SAA-C_PerfectForesight)",
+        },
+        "forbidden_metrics": ["P_Oracle", "P_vs_SAA"],
         "primary_reference": reference,
         "artifacts": {
             str(path.relative_to(output)): sha256(path)
@@ -795,6 +809,179 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         },
     }
     save_json(output / "manifest.json", manifest)
+    return output
+
+
+def _reuse_p1_dat_reference(config, data, daily):
+    """Load the frozen P1 DAT-LoRA paths used by the focused PT-Full contrast."""
+
+    source = _path(config["output"]["root"]) / "real" / GROUP_NAMES["comparison"]
+    manifest_path = source / "manifest.json"
+    quantiles_path = source / "daily_quantiles.csv"
+    if not manifest_path.is_file() or not quantiles_path.is_file():
+        raise FileNotFoundError("Run real --group comparison before real --group dat-full")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    expected_period = [str(config["data"]["test_start"]), str(config["data"]["test_end"])]
+    if not (
+        manifest.get("complete")
+        and manifest.get("group") == "comparison"
+        and manifest.get("config_hash") == config.get("_meta", {}).get("config_hash")
+        and manifest.get("data_identity") == data.identity
+        and manifest.get("evaluation_period") == expected_period
+    ):
+        raise ValueError("The frozen P1 DAT reference has incompatible provenance")
+    quantiles_hash = sha256(quantiles_path)
+    if manifest.get("artifacts", {}).get("daily_quantiles.csv") != quantiles_hash:
+        raise ValueError("The frozen P1 DAT predictions fail their manifest hash")
+
+    frame = pd.read_csv(quantiles_path, parse_dates=["decision_day"])
+    seeds = [int(seed) for seed in config["dat"]["seeds"]]
+    columns = [f"DAT__seed_{seed}" for seed in seeds]
+    if any(column not in frame for column in columns):
+        raise ValueError("The frozen P1 DAT reference does not contain every configured seed")
+    expected_days = pd.to_datetime(daily.decision_day).reset_index(drop=True)
+    if (
+        len(frame) != len(expected_days)
+        or frame.decision_day.duplicated().any()
+        or not frame.decision_day.reset_index(drop=True).equals(expected_days)
+    ):
+        raise ValueError("The frozen P1 DAT predictions do not align exactly to the test days")
+    values = frame[columns].to_numpy(float).T
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError("The frozen P1 DAT predictions are invalid")
+    return values, {
+        "source_p1_directory": str(source),
+        "source_p1_manifest_sha256": sha256(manifest_path),
+        "source_p1_daily_quantiles_sha256": quantiles_hash,
+    }
+
+
+def run_dat_full_ablation(config, smoke=False):
+    """Fit only DAT PT-Full and contrast it with the frozen P1 DAT-LoRA paths."""
+
+    if bool(smoke) != _is_smoke_runtime(config):
+        raise ValueError("Smoke DAT PT-Full runs must use the isolated smoke output namespace")
+    data = FoldData(_path(config["data"]["processed_root"]) / config["data"]["fold"])
+    _validate_real_fold(config, data)
+    output = _path(config["output"]["root"]) / "real" / DAT_FULL_GROUP
+    if output.exists():
+        manifest_path = output / "manifest.json"
+        if manifest_path.is_file():
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if existing.get("complete") and existing.get("config_hash") == config.get("_meta", {}).get(
+                "config_hash"
+            ):
+                return output
+        raise ValueError(f"Incomplete or incompatible DAT PT-Full output exists: {output}")
+
+    daily = data.daily_split("test").sort_values("decision_day", kind="stable").reset_index(drop=True)
+    dat_lora, source = _reuse_p1_dat_reference(config, data, daily)
+    output.mkdir(parents=True)
+    cell = {
+        "label": "PT-Full-FT",
+        "kind": "DAT",
+        "transfer_mode": "full_finetune",
+        "ablation": "full",
+        "information": "full",
+    }
+    seeds = _seeds_for(cell, config)
+    save_json(
+        output / "plan.json",
+        {
+            "group": "dat-full",
+            "cells": [cell],
+            "reference": "DAT",
+            "reference_source": source,
+            "smoke": bool(smoke),
+            "config_hash": config.get("_meta", {}).get("config_hash"),
+        },
+    )
+    values, seed_records = [], []
+    for seed in seeds:
+        prediction, training, artifact = _fit_cell(cell, config, data, seed, smoke)
+        if prediction.shape != (len(daily),):
+            raise ValueError("DAT PT-Full returned misaligned predictions")
+        values.append(prediction)
+        cell_dir = output / "fits" / cell["label"] / str(seed)
+        cell_dir.mkdir(parents=True)
+        save_json(cell_dir / "training.json", training)
+        if artifact is not None:
+            torch.save(artifact, cell_dir / "artifact.pt")
+        seed_records.append({"method": cell["label"], "seed": seed})
+
+    from .real_performance_metrics import evaluate_real_methods, paired_real_block_bootstrap
+
+    arrays = {"DAT": dat_lora, "PT-Full-FT": np.vstack(values)}
+    tau, target = _single_tau_target(config)
+    evaluation = evaluate_real_methods(
+        arrays,
+        daily.D.to_numpy(),
+        daily.It.to_numpy(),
+        data.daily_split("train").D.to_numpy(),
+        tau,
+        target,
+    )
+    evaluated = evaluation["predictions"]
+    columns = {"decision_day": daily.decision_day}
+    for method in ("DAT", "PT-Full-FT"):
+        for index, seed in enumerate(seeds):
+            columns[f"{method}__seed_{seed}"] = arrays[method][index]
+    columns["SAA"] = evaluated["SAA"][0]
+    columns["PerfectForesight"] = evaluated["PerfectForesight"][0]
+    pd.DataFrame(columns).to_csv(output / "daily_quantiles.csv", index=False)
+
+    seed_frame = evaluation["seed_metrics"].copy()
+    seed_lookup = {"DAT": seeds, "PT-Full-FT": seeds}
+    seed_frame["seed"] = [
+        seed_lookup[row.method][int(row.seed_index)] if row.method in seed_lookup else np.nan
+        for row in seed_frame.itertuples(index=False)
+    ]
+    seed_frame.to_csv(output / "seed_metrics.csv", index=False)
+    evaluation["summary"].to_csv(output / "summary.csv", index=False)
+
+    bootstrap = config["evaluation"]["bootstrap"]
+    kwargs = dict(
+        evaluation=evaluation,
+        reference="DAT",
+        comparison_methods=["PT-Full-FT", "SAA", "PerfectForesight"],
+        replicates=100 if smoke else int(bootstrap["replicates"]),
+    )
+    inference = paired_real_block_bootstrap(
+        **kwargs, block_days=int(bootstrap["block_days"]), seed=int(config["seed"])
+    )
+    robust = paired_real_block_bootstrap(
+        **kwargs,
+        block_days=int(bootstrap["robustness_block_days"]),
+        seed=int(config["seed"]) + 1,
+    )
+    pd.DataFrame(inference).to_csv(output / "paired_block_bootstrap_7d.csv", index=False)
+    pd.DataFrame(robust).to_csv(output / "paired_block_bootstrap_14d.csv", index=False)
+    save_json(output / "seed_runs.json", seed_records)
+    save_json(
+        output / "manifest.json",
+        {
+            "complete": True,
+            "group": "dat-full",
+            "name": DAT_FULL_GROUP,
+            "config_hash": config.get("_meta", {}).get("config_hash"),
+            "data_identity": data.identity,
+            "evaluation_period": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
+            "training_protocol": config["data"]["training_protocol"],
+            "methods": ["DAT", "PT-Full-FT", "SAA", "PerfectForesight"],
+            "primary_reference": "DAT",
+            "benchmarks": {
+                "lower": "SAA",
+                "upper": "PerfectForesight",
+                "formula": "(C_SAA-C_method)/(C_SAA-C_PerfectForesight)",
+            },
+            **source,
+            "artifacts": {
+                str(path.relative_to(output)): sha256(path)
+                for path in output.rglob("*")
+                if path.is_file() and path.name != "manifest.json"
+            },
+        },
+    )
     return output
 
 
@@ -1202,6 +1389,7 @@ def summarize_real_study(config, run):
 __all__ = [
     "experiment_plan",
     "run_bridge_pretrain",
+    "run_dat_full_ablation",
     "run_iid_baselines",
     "run_iid_nb",
     "run_real_group",

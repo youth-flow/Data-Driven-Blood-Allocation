@@ -74,16 +74,17 @@ def score_prediction(prediction, dataset, data, config):
         residual = daily.D.to_numpy()[:, None] - prediction
         taus = np.asarray(config["taus"])[None, :]
         return -float(np.maximum(taus * residual, (taus - 1) * residual).mean())
-    return selection_score(
-        evaluate(
-            prediction,
-            daily.D.to_numpy(),
-            daily.It.to_numpy(),
-            data.daily_split("train").D.to_numpy(),
-            config["taus"],
-            config["targets"],
-        )
+    rows = evaluate(
+        prediction,
+        daily.D.to_numpy(),
+        daily.It.to_numpy(),
+        data.daily_split("train").D.to_numpy(),
+        config["taus"],
+        config["targets"],
     )
+    if config.get("selection_metric") == "MeanCost":
+        return -float(np.mean([row["MeanCost"] for row in rows]))
+    return selection_score(rows)
 
 
 def cpu_state(model):

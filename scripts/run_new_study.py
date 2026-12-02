@@ -139,7 +139,9 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
         )
     elif args.command == "real":
         selected = list(REAL_GROUPS) if args.group == "all" else [args.group]
-        if args.group == "iid-mdcev-saa":
+        if args.group == "dat-full":
+            protocols = ["P2-DAT-FULL-FT"]
+        elif args.group == "iid-mdcev-saa":
             protocols = ["IID-MDCEV-SAA"]
         elif args.group == "iid-nb":
             protocols = ["IID-NB-MDCEV-SAA-EXPLORATORY"]
@@ -426,6 +428,8 @@ def dispatch(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
     if args.command == "bridge":
         return _run_bridge(config, args)
     if args.command == "real":
+        if args.group == "dat-full":
+            return _real_study_function("run_dat_full_ablation")(config, smoke=args.smoke)
         if args.group == "iid-mdcev-saa":
             return _real_study_function("run_iid_baselines")(config, smoke=args.smoke)
         if args.group == "iid-nb":
@@ -462,7 +466,7 @@ def _parser() -> argparse.ArgumentParser:
     real = commands.add_parser("real", help="Run real-data fits and held-out P1/P2/P3 experiments")
     real.add_argument(
         "--group",
-        choices=(*REAL_GROUPS, "all", "iid-mdcev-saa", "iid-nb", "iid-seven", "ec-mope"),
+        choices=(*REAL_GROUPS, "all", "dat-full", "iid-mdcev-saa", "iid-nb", "iid-seven", "ec-mope"),
         required=True,
     )
     real.add_argument("--smoke", action="store_true")

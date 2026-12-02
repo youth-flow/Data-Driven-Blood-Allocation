@@ -1,8 +1,10 @@
-"""Synthetic-pretraining checkpoint and LoRA utilities for DAT.
+"""Synthetic-pretraining checkpoint and parameter-efficient DAT transfer.
 
-The base checkpoint is immutable during LoRA fine-tuning.  Low-rank updates are
-registered as weight parametrizations, which also supports the packed
-``in_proj_weight`` used by :class:`torch.nn.MultiheadAttention`.
+The pretrained backbone is immutable during LoRA fine-tuning.  Low-rank
+updates are registered as weight parametrizations, including for the packed
+``in_proj_weight`` used by :class:`torch.nn.MultiheadAttention`.  A small,
+explicit ``modules_to_save`` set may be trained in full for output calibration
+and normalization and is stored alongside the adapters.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ class LoRASpec:
     alpha: float
     target_modules: tuple[str, ...]
     injected_parameters: tuple[str, ...]
+    modules_to_save: tuple[str, ...]
+    saved_parameters: tuple[str, ...]
 
 
 class LoRAWeight(nn.Module):
@@ -70,6 +74,7 @@ def inject_lora(
     rank: int,
     alpha: float | None = None,
     freeze_base: bool = True,
+    modules_to_save: Sequence[str] = (),
 ) -> LoRASpec:
     """Inject LoRA updates into matching DAT projections.
 
@@ -81,8 +86,11 @@ def inject_lora(
     if isinstance(target_modules, str):
         target_modules = (target_modules,)
     patterns = tuple(str(item) for item in target_modules)
+    saved_modules = tuple(str(item) for item in modules_to_save)
     if not patterns:
         raise ValueError("At least one LoRA target pattern is required")
+    if len(saved_modules) != len(set(saved_modules)):
+        raise ValueError("LoRA modules_to_save must be unique")
     rank, alpha = int(rank), float(rank if alpha is None else alpha)
     if freeze_base:
         for parameter in model.parameters():
@@ -105,7 +113,28 @@ def inject_lora(
     if not injected:
         available = [name for name, module in modules if isinstance(module, (nn.Linear, nn.MultiheadAttention))]
         raise ValueError(f"No LoRA target matched {patterns}; available modules include {available}")
-    spec = LoRASpec(rank, alpha, patterns, tuple(injected))
+
+    saved_parameters: list[str] = []
+    named_modules = dict(model.named_modules())
+    for module_name in saved_modules:
+        module = named_modules.get(module_name)
+        if module is None:
+            raise ValueError(f"LoRA module_to_save {module_name!r} does not exist")
+        parameters = tuple(module.named_parameters(recurse=False))
+        if not parameters:
+            raise ValueError(f"LoRA module_to_save {module_name!r} has no direct parameters")
+        for parameter_name, parameter in parameters:
+            parameter.requires_grad_(True)
+            saved_parameters.append(f"{module_name}.{parameter_name}")
+
+    spec = LoRASpec(
+        rank,
+        alpha,
+        patterns,
+        tuple(injected),
+        saved_modules,
+        tuple(saved_parameters),
+    )
     model._lora_spec = spec  # type: ignore[attr-defined]
     return spec
 
@@ -117,21 +146,30 @@ def lora_parameters(model: nn.Module):
 
 
 def trainable_parameter_summary(model: nn.Module) -> dict[str, int]:
+    spec = getattr(model, "_lora_spec", None)
+    saved = set(spec.saved_parameters) if isinstance(spec, LoRASpec) else set()
     return {
         "allocated_parameters": int(sum(parameter.numel() for parameter in model.parameters())),
         "trainable_parameters": int(
             sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
         ),
         "lora_parameters": int(sum(parameter.numel() for parameter in lora_parameters(model))),
+        "modules_to_save_parameters": int(
+            sum(parameter.numel() for name, parameter in model.named_parameters() if name in saved)
+        ),
     }
 
 
 def adapter_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    spec = getattr(model, "_lora_spec", None)
+    if not isinstance(spec, LoRASpec):
+        raise ValueError("Model has no injected LoRA adapter")
+    saved = set(spec.saved_parameters)
     state = model.state_dict()
     return {
         name: value.detach().cpu().clone()
         for name, value in state.items()
-        if name.endswith("lora_A") or name.endswith("lora_B")
+        if name.endswith("lora_A") or name.endswith("lora_B") or name in saved
     }
 
 
@@ -182,6 +220,7 @@ def load_adapter_payload(payload: Mapping[str, Any], model: nn.Module, *, strict
         rank=int(spec["rank"]),
         alpha=float(spec["alpha"]),
         freeze_base=True,
+        modules_to_save=spec.get("modules_to_save", ()),
     )
     load_adapter_state_dict(model, payload["adapter_state"], strict=strict)
     return dict(payload.get("metadata", {}))
@@ -237,12 +276,19 @@ DEFAULT_LORA_TARGETS = (
     "cross_attention.in_proj_weight",
     "cross_attention.out_proj",
     "day_ffn.net.*",
+)
+
+DEFAULT_LORA_MODULES_TO_SAVE = (
     "head",
+    "sa_norm",
+    "query_norm",
+    "memory_norm",
 )
 
 
 __all__ = [
     "DEFAULT_LORA_TARGETS",
+    "DEFAULT_LORA_MODULES_TO_SAVE",
     "LoRASpec",
     "LoRAWeight",
     "adapter_payload",

@@ -5,12 +5,13 @@ from math import comb, cos, pi
 from pathlib import Path
 import numpy as np
 import torch
-from dat_study.runtime import device_for, loader, to_device, prepare_fit, cpu_state
+from dat_study.runtime import cpu_state, device_for, loader, prepare_fit, score_prediction, to_device
 from .model import build_model
 from .constraints import project_parameters
 from .experiments import experiment_config
 from .losses import pinball_loss
 from .transfer import (
+    DEFAULT_LORA_MODULES_TO_SAVE,
     DEFAULT_LORA_TARGETS,
     adapter_payload,
     inject_lora,
@@ -91,6 +92,7 @@ def _packed_dataset(dataset, device, config):
 
 @torch.no_grad()
 def _predict_packed(model, packed):
+    model.eval()
     values = []
     for start in range(0, len(packed["demand"]), 1024):
         batch = {key: value[start : start + 1024] for key, value in packed.items()}
@@ -98,11 +100,22 @@ def _predict_packed(model, packed):
     return np.concatenate(values)
 
 
-def fit_daily(model, kind, training, data, config, epochs, validation=None):
+def fit_daily(
+    model,
+    kind,
+    training,
+    data,
+    config,
+    epochs,
+    validation=None,
+    include_initial_validation=False,
+):
     training_config = config["training"]
     decay = float(training_config.get("weight_decay", 0.0))
     decay_parameters, no_decay_parameters = [], []
     for parameter in model.parameters():
+        if not parameter.requires_grad:
+            continue
         (decay_parameters if parameter.ndim > 1 else no_decay_parameters).append(parameter)
     optimizer = torch.optim.AdamW(
         [
@@ -113,7 +126,11 @@ def fit_daily(model, kind, training, data, config, epochs, validation=None):
         betas=tuple(training_config.get("betas", (0.9, 0.999))),
         eps=float(training_config.get("eps", 1e-8)),
     )
-    best, stale, best_epoch, state, history = np.inf, 0, 0, None, []
+    # ``score_prediction`` is maximized for both supported validation rules:
+    # it returns negative pinball for the legacy/default rule and the common
+    # operational score for the formal real-data study.  The training gradient
+    # remains the scalar pinball loss in either case.
+    best, stale, best_epoch, state, history = -np.inf, 0, 0, None, []
     tau = config["taus"][0]
     device = device_for(config)
     packed = _packed_dataset(training, device, config)
@@ -134,6 +151,30 @@ def fit_daily(model, kind, training, data, config, epochs, validation=None):
         denominator = max(1, max_steps - warmup_steps - 1)
         progress = min(1.0, max(0.0, (step - warmup_steps) / denominator))
         return minimum_lr + 0.5 * (peak_lr - minimum_lr) * (1.0 + cos(pi * progress))
+
+    def validation_row(epoch, steps, score):
+        row = {
+            "epoch": int(epoch),
+            "optimizer_steps": int(steps),
+            "learning_rate": learning_rate(max(0, steps - 1)) if steps else learning_rate(0),
+            "validation_score": float(score),
+        }
+        selection_metric = config.get("selection_metric", "pinball")
+        if selection_metric == "pinball":
+            row["validation_pinball"] = -float(score)
+        elif selection_metric == "MeanCost":
+            row["validation_MeanCost"] = -float(score)
+        return row
+
+    if validation is not None and include_initial_validation:
+        q = (
+            _predict_packed(model, validation_packed)[:, 0]
+            if validation_packed is not None
+            else predict(model, kind, validation, data, config)[:, 0]
+        )
+        best = score_prediction(q[:, None], validation, data, config)
+        best_epoch, state = 0, cpu_state(model)
+        history.append(validation_row(0, 0, best))
 
     for epoch in range(int(epochs)):
         model.train()
@@ -179,10 +220,9 @@ def fit_daily(model, kind, training, data, config, epochs, validation=None):
                 if validation_packed is not None
                 else predict(model, kind, validation, data, config)[:, 0]
             )
-            residual = validation.daily.D.to_numpy() - q
-            score = float(np.maximum(tau * residual, (tau - 1) * residual).mean())
-            row["validation_pinball"] = score
-            if score < best:
+            score = score_prediction(q[:, None], validation, data, config)
+            row.update(validation_row(epoch + 1, global_step, score))
+            if score > best:
                 best, best_epoch, stale, state = score, epoch + 1, 0, cpu_state(model)
             else:
                 stale += 1
@@ -199,12 +239,16 @@ def fit_daily(model, kind, training, data, config, epochs, validation=None):
         model.load_state_dict(state)
     from .model import structural_parameter_counts
 
-    return {
+    result = {
         "epochs": best_epoch,
         "optimizer_steps": global_step,
         "history": history,
         **structural_parameter_counts(model),
     }
+    if validation is not None:
+        result["validation_score"] = float(best)
+        result["selection_metric"] = config.get("selection_metric", "pinball")
+    return result
 
 
 def fit_predict(data, config, recipe=None):
@@ -292,7 +336,16 @@ def fit_transfer_predict(data, config, transfer=None, recipe=None):
             }
         elif mode == "full_finetune":
             model.requires_grad_(True)
-            result = fit_daily(model, "DAT-full-finetune", training, data, selected, epochs, validation)
+            result = fit_daily(
+                model,
+                "DAT-full-finetune",
+                training,
+                data,
+                selected,
+                epochs,
+                validation,
+                include_initial_validation=True,
+            )
             result.update(transfer_mode=mode, **trainable_parameter_summary(model))
         else:
             spec = inject_lora(
@@ -301,18 +354,30 @@ def fit_transfer_predict(data, config, transfer=None, recipe=None):
                 rank=int(settings["rank"]),
                 alpha=settings.get("alpha"),
                 freeze_base=True,
+                modules_to_save=settings.get("modules_to_save", DEFAULT_LORA_MODULES_TO_SAVE),
             )
             # Projecting the whole parametrized model would also rescale the
             # frozen synthetic checkpoint.  LoRA therefore trains unconstrained
             # low-rank increments while preserving the base exactly.
             lora_config = deepcopy(selected)
             lora_config.setdefault("constraints", {})["enabled"] = False
-            result = fit_daily(model, "DAT-LoRA", training, data, lora_config, epochs, validation)
+            result = fit_daily(
+                model,
+                "DAT-LoRA",
+                training,
+                data,
+                lora_config,
+                epochs,
+                validation,
+                include_initial_validation=True,
+            )
             result.update(
                 transfer_mode=mode,
                 lora_rank=spec.rank,
                 lora_alpha=spec.alpha,
                 lora_targets=list(spec.injected_parameters),
+                modules_to_save=list(spec.modules_to_save),
+                saved_parameters=list(spec.saved_parameters),
                 **trainable_parameter_summary(model),
             )
             scalar_adapters.append(

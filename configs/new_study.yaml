@@ -149,21 +149,23 @@ transfer:
       - cross_attention.in_proj_weight
       - cross_attention.out_proj
       - day_ffn.net.*
+    modules_to_save:
       - head
+      - sa_norm
+      - query_norm
+      - memory_norm
   full_finetune_ablation: true
   synthetic_only_ablation: true
 
 groups:
   comparison:
-    - DAT
-    - MDCEV-PTO
-    - SAA
+    - L-PTO
     - NN-PTO
-    - wSAA
+    - Set-PTO
     - LQR
     - NN-QR
-    - DeepSets-ETO
-    - DAT-Scratch
+    - Set-QR
+    - DAT
   ablation:
     - DAT
     - No-SA
@@ -211,8 +213,8 @@ groups:
       - request_reserve_p90
 
 evaluation:
-  metrics: [MeanCost, Coverage_0.9, SL_280, Pinball, P_vs_SAA]
-  forbidden_metrics: [P_Oracle]
+  metrics: [MeanCost, Coverage_0.9, SL_280, Pinball, P]
+  forbidden_metrics: [P_Oracle, P_vs_SAA]
   bootstrap:
     type: paired_moving_block
     replicates: 2000

@@ -82,6 +82,12 @@ def test_new_study_config_freezes_data_decision_and_algorithms():
     assert config["dat"]["real_training"]["steps"] == 800
     assert config["transfer"]["lora"]["rank"] == 4
     assert config["transfer"]["lora"]["alpha"] == 8.0
+    assert config["transfer"]["lora"]["modules_to_save"] == [
+        "head",
+        "sa_norm",
+        "query_norm",
+        "memory_norm",
+    ]
     assert set(config["dat"]["pretrained_checkpoints"]["EC-MoPE-MLE"]) == {
         "full",
         "no_self_attention",
@@ -98,15 +104,13 @@ def test_new_study_config_defines_p1_p2_p3_and_two_service_metrics():
     config = load_new_study_config(CONFIG_PATH, repo_root=ROOT)
 
     assert config["groups"]["comparison"] == [
-        "DAT",
-        "MDCEV-PTO",
-        "SAA",
+        "L-PTO",
         "NN-PTO",
-        "wSAA",
+        "Set-PTO",
         "LQR",
         "NN-QR",
-        "DeepSets-ETO",
-        "DAT-Scratch",
+        "Set-QR",
+        "DAT",
     ]
     assert "No-State-Patient" in config["groups"]["ablation"]
     assert set(config["groups"]["information"]) == {"L0", "L1", "L2", "L3"}
@@ -161,7 +165,7 @@ def test_new_study_config_defines_p1_p2_p3_and_two_service_metrics():
             "independent validation and test",
         ),
         (lambda value: value["theory"].update(performance_comparisons=True), "no performance comparisons"),
-        (lambda value: value["evaluation"]["metrics"].append("P_Oracle"), "exclude P_Oracle"),
+        (lambda value: value["evaluation"]["metrics"].append("P_Oracle"), "obsolete ratios"),
     ],
 )
 def test_new_study_config_rejects_design_drift(mutate, message):
@@ -190,6 +194,10 @@ def test_new_study_config_rejects_design_drift(mutate, message):
             },
         ),
         (["real", "--group", "all"], {"command": "real", "protocols": ["P1", "P2", "P3"]}),
+        (
+            ["real", "--group", "dat-full"],
+            {"command": "real", "protocols": ["P2-DAT-FULL-FT"]},
+        ),
         (
             ["real", "--group", "iid-mdcev-saa"],
             {"command": "real", "protocols": ["IID-MDCEV-SAA"]},
