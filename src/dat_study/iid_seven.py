@@ -1,4 +1,4 @@
-"""Frozen seven-method fits with full 2019 validation and 2020 test evaluation."""
+"""Frozen seven learning methods plus MDCEV-PTO on 2019 and 2020."""
 
 from __future__ import annotations
 
@@ -23,7 +23,9 @@ from .real_study import (
     _fit_cell,
     _fixed_steps,
     _is_smoke_runtime,
+    _mdcev_provenance,
     _path,
+    _reuse_frozen_iid_mdcev,
     _single_tau_target,
     _validate_real_fold,
 )
@@ -31,9 +33,9 @@ from .registry import backend as model_backend
 from .runtime import cpu_state, prepare_fit
 
 
-PROTOCOL_VERSION = "iid_seven_dual_eval_v2"
+PROTOCOL_VERSION = "iid_seven_plus_mdcev_dual_eval_v3"
 EVALUATION_ROLES = ("validation", "test")
-METHODS = (
+LEARNING_METHODS = (
     "L-PTO",
     "NN-PTO",
     "Set-PTO",
@@ -42,6 +44,8 @@ METHODS = (
     "Set-QR",
     "DAT",
 )
+STRUCTURAL_METHODS = ("MDCEV-PTO",)
+METHODS = LEARNING_METHODS + STRUCTURAL_METHODS
 BACKENDS = {
     "L-PTO": "L-PTO",
     "NN-PTO": "NN-PTO",
@@ -84,6 +88,8 @@ class _EvaluationView:
 def _method_seeds(method: str, config) -> list[int]:
     if method not in METHODS:
         raise ValueError(f"Unknown IID-seven method: {method}")
+    if method == "MDCEV-PTO":
+        return [int(config["mech"]["seed"])]
     if method in STOCHASTIC_METHODS:
         seeds = [int(seed) for seed in config["dat"]["seeds"]]
         if not seeds or len(seeds) != len(set(seeds)):
@@ -95,7 +101,13 @@ def _method_seeds(method: str, config) -> list[int]:
 def _plan(config) -> list[dict]:
     cells = []
     for method in METHODS:
-        if method == "DAT":
+        if method == "MDCEV-PTO":
+            cell = {
+                "label": method,
+                "kind": "structural_baseline",
+                "selection_role": "2019 validation decision-cost selection",
+            }
+        elif method == "DAT":
             cell = {
                 "label": method,
                 "kind": "DAT",
@@ -178,6 +190,50 @@ def _artifact_prediction(cell, artifact, config, data, seed, smoke, role):
     return values
 
 
+def _mdcev_predictions(config, data, smoke):
+    """Return the frozen structural baseline for both reporting periods.
+
+    The already-audited 2020 path is reused when available.  The 2019 path is
+    simulated from the same deployed artifact and is explicitly reported as
+    the MDCEV selection period rather than an untouched validation result.
+    """
+
+    from .mdcev_pto import predict_mdcev_pto
+
+    tau, _target = _single_tau_target(config)
+    mech = config["mech"]
+    draws = 16 if smoke else int(mech["conditional_draws"])
+    kwargs = {
+        "data": data,
+        "calibration_path": _path(mech["calibration_artifact"]),
+        "mdcev_path": _path(mech["mdcev_artifact"]),
+        "tau": tau,
+        "draws": draws,
+        "chunk_paths": int(mech["conditional_chunk_paths"]),
+        "seed": int(mech["seed"]),
+    }
+    validation = predict_mdcev_pto(**kwargs, role="validation")[:, 0]
+    reuse = {"reused_test_mdcev": False}
+    if not smoke:
+        try:
+            test, reuse = _reuse_frozen_iid_mdcev(
+                config,
+                data,
+                data.daily_split("test").reset_index(drop=True),
+                _mdcev_provenance(config),
+            )
+            test = test[0]
+            reuse = {"reused_test_mdcev": True, **reuse}
+        except FileNotFoundError:
+            test = predict_mdcev_pto(**kwargs, role="test")[:, 0]
+    else:
+        test = predict_mdcev_pto(**kwargs, role="test")[:, 0]
+    return {
+        "validation": validation[None, :],
+        "test": np.asarray(test, float)[None, :],
+    }, reuse
+
+
 def _fit_dat_final_checkpoint(cell, config, data, seed, smoke):
     """Fit DAT for the fixed budget; 2019 evaluates but never selects weights."""
 
@@ -226,9 +282,9 @@ def _prediction_frame(daily, predictions, config):
     return pd.DataFrame(columns)
 
 
-def _predictions_from_frame(frame, config, *, legacy=False):
+def _predictions_from_frame(frame, config, *, legacy=False, methods=METHODS):
     result = {}
-    for method in METHODS:
+    for method in methods:
         source = LEGACY_LABELS.get(method, method) if legacy else method
         columns = [f"{source}__seed_{seed}" for seed in _method_seeds(method, config)]
         if not set(columns) <= set(frame):
@@ -252,7 +308,9 @@ def _seed_metrics(role, daily, predictions, train_demand, config):
             )[0]
             records.append(
                 {
-                    "evaluation_role": role,
+                    "evaluation_role": (
+                        "validation_selection" if role == "validation" and method == "MDCEV-PTO" else role
+                    ),
                     "method": method,
                     "seed": seed,
                     "MeanCost": metric["MeanCost"],
@@ -315,15 +373,16 @@ def _write_plan(output, config, smoke):
                 str(config["data"]["validation_end"]),
             ],
             "test_window": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
-            "validation_role": "full evaluation only; no tuning or checkpoint selection",
-            "hyperparameter_search": False,
+            "learning_method_validation_role": "full evaluation only; no tuning or checkpoint selection",
+            "mdcev_validation_role": "rank/gamma selection period and reported selection-period performance",
+            "learning_method_hyperparameter_search": False,
             "smoke": bool(smoke),
             "config_hash": config.get("_meta", {}).get("config_hash"),
         },
     )
 
 
-def _write_manifest(output, config, data, smoke):
+def _write_manifest(output, config, data, smoke, mdcev_reuse=None):
     tau, target = _single_tau_target(config)
     bootstrap = config["evaluation"]["bootstrap"]
     model_configs = _model_configs(config)
@@ -334,6 +393,8 @@ def _write_manifest(output, config, data, smoke):
             "protocol_version": PROTOCOL_VERSION,
             "group": "iid-seven",
             "methods": list(METHODS),
+            "learning_methods": list(LEARNING_METHODS),
+            "structural_baselines": list(STRUCTURAL_METHODS),
             "primary_reference": REFERENCE,
             "config_hash": config.get("_meta", {}).get("config_hash"),
             "data_identity": data.identity,
@@ -343,7 +404,10 @@ def _write_manifest(output, config, data, smoke):
                 "test": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
             },
             "training_protocol": config["data"]["training_protocol"],
-            "hyperparameter_search": False,
+            "learning_method_hyperparameter_search": False,
+            "mdcev_validation_role": "selection_and_report",
+            "structural_provenance": {"MDCEV-PTO": _mdcev_provenance(config)},
+            "structural_reuse": dict(mdcev_reuse or {}),
             "metrics": ["MeanCost", f"Coverage_{tau:g}", f"SL_{target:g}", "Pinball", "P_vs_SAA"],
             "bootstrap": {
                 "type": "paired_moving_block",
@@ -372,7 +436,13 @@ def _upgrade_prior_output(output, config, data, smoke):
         daily = data.daily_split(role).reset_index(drop=True)
         if not frame.decision_day.equals(daily.decision_day.reset_index(drop=True)):
             raise ValueError(f"Prior {role} predictions do not align with the frozen fold")
-        predictions[role] = _predictions_from_frame(frame, config, legacy=True)
+        predictions[role] = _predictions_from_frame(
+            frame, config, legacy=True, methods=LEARNING_METHODS
+        )
+
+    mdcev, reuse = _mdcev_predictions(config, data, smoke)
+    for role in EVALUATION_ROLES:
+        predictions[role]["MDCEV-PTO"] = mdcev[role]
 
     fits = output / "fits"
     for method, legacy in LEGACY_LABELS.items():
@@ -405,23 +475,31 @@ def _upgrade_prior_output(output, config, data, smoke):
             smoke,
         )
     _write_plan(output, config, smoke)
-    _write_manifest(output, config, data, smoke)
+    _write_manifest(output, config, data, smoke, reuse)
     return output
 
 
 def _refresh_current_output(output, config, data, smoke):
-    """Refresh metadata after a public method rename without changing predictions."""
+    """Add MDCEV-PTO to an existing seven-learning-method result."""
 
     train_demand = data.daily_split("train").D.to_numpy(float)
+    predictions_by_role = {}
     for role in EVALUATION_ROLES:
         frame = pd.read_csv(output / f"{role}_daily_quantiles.csv", parse_dates=["decision_day"])
         daily = data.daily_split(role).reset_index(drop=True)
         if not frame.decision_day.equals(daily.decision_day.reset_index(drop=True)):
             raise ValueError(f"Saved {role} predictions do not align with the frozen fold")
-        predictions = _predictions_from_frame(frame, config)
+        predictions_by_role[role] = _predictions_from_frame(
+            frame, config, methods=LEARNING_METHODS
+        )
+    mdcev, reuse = _mdcev_predictions(config, data, smoke)
+    for role in EVALUATION_ROLES:
+        daily = data.daily_split(role).reset_index(drop=True)
+        predictions = predictions_by_role[role]
+        predictions["MDCEV-PTO"] = mdcev[role]
         _write_role_outputs(output, role, daily, predictions, train_demand, config, smoke)
     _write_plan(output, config, smoke)
-    _write_manifest(output, config, data, smoke)
+    _write_manifest(output, config, data, smoke, reuse)
     return output
 
 
@@ -442,7 +520,10 @@ def run_iid_seven(config, smoke: bool = False) -> Path:
             )
             if compatible and existing.get("protocol_version") == PROTOCOL_VERSION:
                 return output
-            if compatible and existing.get("protocol_version") == "iid_seven_dual_eval_v1":
+            if compatible and existing.get("protocol_version") in {
+                "iid_seven_dual_eval_v1",
+                "iid_seven_dual_eval_v2",
+            }:
                 return _refresh_current_output(output, config, data, smoke)
             prior = (
                 existing.get("complete")
@@ -460,6 +541,8 @@ def run_iid_seven(config, smoke: bool = False) -> Path:
     predictions = {role: {} for role in EVALUATION_ROLES}
     seed_records = []
     for cell in _plan(config):
+        if cell["label"] == "MDCEV-PTO":
+            continue
         role_values = {role: [] for role in EVALUATION_ROLES}
         for seed in cell["seeds"]:
             if cell["label"] == "DAT":
@@ -491,12 +574,23 @@ def run_iid_seven(config, smoke: bool = False) -> Path:
         for role in EVALUATION_ROLES:
             predictions[role][cell["label"]] = np.vstack(role_values[role])
 
+    mdcev, reuse = _mdcev_predictions(config, data, smoke)
+    for role in EVALUATION_ROLES:
+        predictions[role]["MDCEV-PTO"] = mdcev[role]
+
     train_demand = data.daily_split("train").D.to_numpy(float)
     for role in EVALUATION_ROLES:
         _write_role_outputs(output, role, daily[role], predictions[role], train_demand, config, smoke)
     save_json(output / "seed_runs.json", seed_records)
-    _write_manifest(output, config, data, smoke)
+    _write_manifest(output, config, data, smoke, reuse)
     return output
 
 
-__all__ = ["METHODS", "PROTOCOL_VERSION", "REFERENCE", "run_iid_seven"]
+__all__ = [
+    "LEARNING_METHODS",
+    "METHODS",
+    "PROTOCOL_VERSION",
+    "REFERENCE",
+    "STRUCTURAL_METHODS",
+    "run_iid_seven",
+]

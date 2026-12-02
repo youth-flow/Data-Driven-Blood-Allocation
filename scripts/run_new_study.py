@@ -114,7 +114,7 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
         elif args.group == "iid-nb":
             protocols = ["IID-NB-MDCEV-SAA-EXPLORATORY"]
         elif args.group == "iid-seven":
-            protocols = ["IID-SEVEN-FROZEN-METHODS"]
+            protocols = ["IID-SEVEN-PLUS-MDCEV"]
         else:
             protocols = [next(key for key, value in GROUP_IDS.items() if value == group) for group in selected]
         common.update(

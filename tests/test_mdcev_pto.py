@@ -97,6 +97,54 @@ def test_predict_mdcev_pto_is_aligned_and_uses_fixed_mc(monkeypatch, tmp_path):
     assert fold.requested == [("daily", "test"), ("orders", "test")]
 
 
+def test_predict_mdcev_pto_supports_frozen_validation_role(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        pto.MECHCalibration,
+        "load",
+        lambda _: SimpleNamespace(metadata={"train_start": "2013-01-18", "train_end": "2018-12-28"}),
+    )
+    monkeypatch.setattr(
+        pto.LinearMDCEVFit,
+        "load",
+        lambda _: SimpleNamespace(
+            selected_rank=0,
+            phi_day_dimension=22,
+            inventory_enters_phi=False,
+            outside_good="linear",
+        ),
+    )
+
+    class FakeMechanism:
+        def __init__(self, calibration, fitted):
+            pass
+
+        def simulate_conditional_demand(self, patients, day, inventory, **kwargs):
+            return np.arange(4, dtype=float)
+
+    monkeypatch.setattr(pto, "MECHDGP", FakeMechanism)
+    fold = _fold()
+    result = pto.predict_mdcev_pto(
+        fold,
+        tmp_path / "calibration.json",
+        tmp_path / "fit.npz",
+        draws=4,
+        role="validation",
+    )
+    assert result.shape == (2, 1)
+    assert fold.requested == [("daily", "validation"), ("orders", "validation")]
+
+
+def test_predict_mdcev_pto_rejects_unknown_role(tmp_path):
+    with pytest.raises(ValueError, match="role must be validation or test"):
+        pto.predict_mdcev_pto(
+            _fold(),
+            tmp_path / "calibration.json",
+            tmp_path / "fit.npz",
+            draws=4,
+            role="future",
+        )
+
+
 def test_predict_mdcev_pto_accepts_validation_selected_non_two_rank(monkeypatch, tmp_path):
     monkeypatch.setattr(
         pto.MECHCalibration,

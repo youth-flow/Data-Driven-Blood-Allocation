@@ -29,18 +29,23 @@ def predict_mdcev_pto(
     draws=2048,
     chunk_paths=256,
     seed=20261130,
+    role="test",
 ):
-    """Return conditional MECH demand quantiles for the frozen real test days.
+    """Return conditional MECH demand quantiles for one frozen evaluation role.
 
     The fitted hierarchical generator supplies the conditional distribution;
     the operational decision is still made by the common evaluation layer.
     Only the privacy-safe derived fold is read and no row-level artifact is
-    written.  The returned array has shape ``(test_days, 1)``.
+    written.  ``role`` may be ``"validation"`` or ``"test"``; the returned
+    array has shape ``(role_days, 1)``.
     """
     tau = float(tau)
     draws, chunk_paths, seed = int(draws), int(chunk_paths), int(seed)
+    role = str(role)
     if not 0 < tau < 1 or min(draws, chunk_paths) <= 0:
         raise ValueError("MDCEV-PTO requires a valid quantile and positive Monte Carlo sizes")
+    if role not in {"validation", "test"}:
+        raise ValueError("MDCEV-PTO role must be validation or test")
     if getattr(data, "eval_role", None) != "test" or set(getattr(data, "evaluation_roles", ())) != {
         "validation",
         "test",
@@ -71,8 +76,8 @@ def predict_mdcev_pto(
         raise ValueError("MDCEV-PTO requires the linear outside-good hospital model")
     mechanism = MECHDGP(calibration, fitted)
 
-    daily = data.daily_split("test").sort_values("decision_day", kind="stable").reset_index(drop=True)
-    orders = data.order_split("test").reset_index(drop=True)
+    daily = data.daily_split(role).sort_values("decision_day", kind="stable").reset_index(drop=True)
+    orders = data.order_split(role).reset_index(drop=True)
     grouped = orders.groupby("decision_day", sort=False).indices
     quantiles = np.empty(len(daily), dtype=float)
     for position, row in enumerate(daily.itertuples(index=False)):

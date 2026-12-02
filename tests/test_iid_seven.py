@@ -58,21 +58,30 @@ def _config(tmp_path):
         },
         "decision": {"tau": 0.9, "target_inventory": 280.0},
         "dat": {"seeds": [101, 102], "config": configs["DAT"]},
+        "mech": {
+            "seed": 303,
+            "conditional_draws": 2048,
+            "conditional_chunk_paths": 256,
+            "calibration_artifact": str(tmp_path / "calibration.json"),
+            "mdcev_artifact": str(tmp_path / "mdcev.npz"),
+        },
         "evaluation": {"bootstrap": {"replicates": 20, "block_days": 7, "robustness_block_days": 14}},
         "output": {"root": str(tmp_path / "output")},
     }, configs
 
 
 def test_iid_seven_seed_and_plan_contract():
-    config = {"seed": 7, "dat": {"seeds": [11, 12, 13, 14, 15]}}
+    config = {"seed": 7, "dat": {"seeds": [11, 12, 13, 14, 15]}, "mech": {"seed": 23}}
     for method in ("L-PTO", "LQR"):
         assert iid_seven._method_seeds(method, config) == [7]
     for method in ("NN-PTO", "Set-PTO", "NN-QR", "Set-QR", "DAT"):
         assert iid_seven._method_seeds(method, config) == [11, 12, 13, 14, 15]
+    assert iid_seven._method_seeds("MDCEV-PTO", config) == [23]
     plan = iid_seven._plan(config)
     assert [cell["label"] for cell in plan] == list(iid_seven.METHODS)
-    dat = plan[-1]
+    dat = next(cell for cell in plan if cell["label"] == "DAT")
     assert dat["kind"] == "DAT" and dat["transfer_mode"] == "scratch"
+    assert plan[-1]["kind"] == "structural_baseline"
 
 
 def test_run_iid_seven_writes_validation_and_test_outputs(tmp_path, monkeypatch):
@@ -101,18 +110,34 @@ def test_run_iid_seven_writes_validation_and_test_outputs(tmp_path, monkeypatch)
     monkeypatch.setattr(iid_seven, "_fit_cell", fake_fit)
     monkeypatch.setattr(iid_seven, "_fit_dat_final_checkpoint", fake_fit)
     monkeypatch.setattr(iid_seven, "_artifact_prediction", fake_replay)
+    monkeypatch.setattr(
+        iid_seven,
+        "_mdcev_predictions",
+        lambda _config, _data, _smoke: (
+            {
+                "validation": np.full((1, 18), 14.0),
+                "test": np.full((1, 20), 15.0),
+            },
+            {"reused_test_mdcev": True},
+        ),
+    )
+    monkeypatch.setattr(iid_seven, "_mdcev_provenance", lambda _config: {"mdcev_rank": 0})
     output = iid_seven.run_iid_seven(config)
 
     for role, days in (("validation", 18), ("test", 20)):
         summary = pd.read_csv(output / f"{role}_summary.csv")
         assert summary.method.tolist() == list(iid_seven.METHODS)
-        assert summary.evaluation_role.eq(role).all()
+        expected_roles = {role, "validation_selection"} if role == "validation" else {role}
+        assert set(summary.evaluation_role) == expected_roles
         assert summary.evaluation_days.eq(days).all()
         seeds = summary.set_index("method").seeds.to_dict()
         assert seeds["L-PTO"] == seeds["LQR"] == 1
         assert seeds["NN-PTO"] == seeds["Set-PTO"] == seeds["NN-QR"] == seeds["Set-QR"] == seeds["DAT"] == 2
-        assert (output / f"{role}_daily_quantiles.csv").is_file()
-        assert (output / f"{role}_paired_block_bootstrap_7d.csv").is_file()
+        assert seeds["MDCEV-PTO"] == 1
+        daily_path = output / f"{role}_daily_quantiles.csv"
+        assert "MDCEV-PTO__seed_303" in pd.read_csv(daily_path, nrows=1).columns
+        bootstrap_path = output / f"{role}_paired_block_bootstrap_7d.csv"
+        assert len(pd.read_csv(bootstrap_path)) == (len(iid_seven.METHODS) - 1) * 5
         assert (output / f"{role}_paired_block_bootstrap_14d.csv").is_file()
     assert not (output / "summary.csv").exists()
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
@@ -121,4 +146,6 @@ def test_run_iid_seven_writes_validation_and_test_outputs(tmp_path, monkeypatch)
     assert manifest["primary_reference"] == "DAT"
     assert manifest["methods"] == list(iid_seven.METHODS)
     assert manifest["evaluation_roles"] == ["validation", "test"]
-    assert manifest["hyperparameter_search"] is False
+    assert manifest["learning_method_hyperparameter_search"] is False
+    assert manifest["learning_methods"] == list(iid_seven.LEARNING_METHODS)
+    assert manifest["structural_baselines"] == ["MDCEV-PTO"]

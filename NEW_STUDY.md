@@ -30,11 +30,16 @@ python scripts/run_new_study.py real --group comparison
 python scripts/run_new_study.py real --group ablation
 python scripts/run_new_study.py real --group information
 python scripts/run_new_study.py real --group iid-mdcev-saa
+python scripts/run_new_study.py real --group iid-seven
 python scripts/run_new_study.py real --group iid-nb
 python scripts/run_new_study.py real --group all
 
 python scripts/run_new_study.py summarize --run <run-id-or-path>
 ```
+
+`iid-seven` 的统一汇总保留七个学习方法，并追加 `MDCEV-PTO` 结构化基准。2019 对
+`MDCEV-PTO` 标记为参数选择期，2020 为独立测试期；已有 2020 MDCEV 预测经 provenance
+与哈希校验后直接复用。
 
 每个执行命令均可先用全局 `--dry-run` 检查配置和派发计划。`theory`、`bridge`、`real`
 还提供 `--smoke`，仅用于接口联通检查，不形成正式结果。
