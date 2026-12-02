@@ -19,7 +19,7 @@ def _evaluation():
         demand,
         inventory,
         training,
-        oracle_prediction=demand,
+        oracle_prediction=np.full(4, 4.0),
         tau=0.5,
         target=10.0,
     )
@@ -29,13 +29,12 @@ def test_synthetic_references_and_seed_level_outcomes():
     result = _evaluation()
     summary = result["summary"].set_index("method")
     assert result["saa_quantile"] == 8.0
-    assert summary.loc["SAA", "P_SAA"] == 0.0
-    assert summary.loc["SAA", "P_Oracle"] == 0.0
-    assert summary.loc["Oracle", "P_Oracle"] == 1.0
+    assert summary.loc["SAA", "P"] == 0.0
+    assert np.isclose(summary.loc["Oracle", "P"], 0.6)
+    assert summary.loc["PerfectForesight", "P"] == 1.0
     assert summary.loc["DAT", "seeds"] == 2
     assert np.isclose(summary.loc["DAT", "MeanCost"], 1.25)
-    assert np.isclose(summary.loc["DAT", "P_SAA"], 0.5)
-    assert np.isclose(summary.loc["DAT", "P_Oracle"], 0.5)
+    assert np.isclose(summary.loc["DAT", "P"], 0.5)
     assert summary.loc["DAT", "MeanCost_seed_sd"] > 0.0
 
     # The contract averages daily seed outcomes, not predictions into an ensemble.
@@ -58,6 +57,41 @@ def test_synthetic_prediction_bounds_are_common_and_explicit():
     expected = np.array([35.0, 30.0]).mean()
     observed = result["summary"].set_index("method").loc["bounded", "MeanCost"]
     assert np.isclose(observed, expected)
+
+
+def test_perfect_foresight_is_not_clipped_by_the_model_output_bound():
+    result = evaluate_synthetic_methods(
+        {"bounded": np.array([100.0])},
+        np.array([100.0]),
+        np.array([20.0]),
+        np.array([0.0, 20.0]),
+        oracle_prediction=np.array([70.0]),
+        tau=0.5,
+        target=20.0,
+        prediction_bounds=(0.0, 70.0),
+    )
+
+    perfect_cost = result["daily"]["PerfectForesight"]["MeanCost"]
+    bounded_cost = result["daily"]["bounded"]["MeanCost"]
+    assert np.allclose(perfect_cost, [0.0])
+    assert np.allclose(bounded_cost, [15.0])
+
+
+def test_perfect_foresight_observes_demand_but_cannot_dispose_excess_inventory():
+    demand = np.array([2.0, 4.0])
+    result = evaluate_synthetic_methods(
+        {"candidate": np.zeros(2)},
+        demand,
+        np.array([20.0, 10.0]),
+        np.array([0.0, 10.0]),
+        oracle_prediction=demand,
+        tau=0.5,
+        target=10.0,
+    )
+
+    perfect_cost = result["daily"]["PerfectForesight"]["MeanCost"]
+    assert np.allclose(perfect_cost, [4.0, 0.0])
+    assert result["summary"].set_index("method").loc["PerfectForesight", "P"] == 1.0
 
 
 def test_paired_iid_bootstrap_is_reproducible_and_holm_adjusted():
@@ -86,11 +120,12 @@ def test_paired_iid_bootstrap_is_reproducible_and_holm_adjusted():
         "Pinball",
         "Coverage_0.5",
         "SL_10",
-        "P_SAA",
-        "P_Oracle",
+        "P",
     }
-    oracle_p = intervals[(intervals.method == "Oracle") & (intervals.metric == "P_Oracle")]
-    assert np.isclose(oracle_p.iloc[0].estimate, 1.0)
+    perfect_p = intervals[
+        (intervals.method == "PerfectForesight") & (intervals.metric == "P")
+    ]
+    assert np.isclose(perfect_p.iloc[0].estimate, 1.0)
 
 
 def test_synthetic_metrics_reject_reserved_or_misaligned_predictions():
@@ -103,6 +138,13 @@ def test_synthetic_metrics_reject_reserved_or_misaligned_predictions():
         assert "reserved" in str(error)
     else:
         raise AssertionError("reserved SAA name was accepted")
+
+    try:
+        evaluate_synthetic_methods({"PerfectForesight": demand}, *common)
+    except ValueError as error:
+        assert "reserved" in str(error)
+    else:
+        raise AssertionError("reserved PerfectForesight name was accepted")
 
     try:
         evaluate_synthetic_methods({"bad": np.array([1.0])}, *common)

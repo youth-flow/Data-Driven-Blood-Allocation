@@ -36,6 +36,7 @@ from .synthetic_linear_qr import fit_predict as fit_synthetic_linear_qr
 
 
 PROTOCOL_VERSION = "ec_mope_mle_performance_v1"
+EVALUATION_CONTRACT = "perfect_foresight_normalized_p_v2"
 LEARNING_METHODS = (
     "L-PTO",
     "NN-PTO",
@@ -46,8 +47,8 @@ LEARNING_METHODS = (
     "DAT",
 )
 STOCHASTIC_METHODS = frozenset(("NN-PTO", "Set-PTO", "LQR", "NN-QR", "Set-QR", "DAT"))
-REFERENCES = ("SAA", "Oracle")
-METHODS = ("SAA", *LEARNING_METHODS, "Oracle")
+REFERENCES = ("SAA", "Oracle", "PerfectForesight")
+METHODS = ("SAA", *LEARNING_METHODS, "Oracle", "PerfectForesight")
 
 
 def _fingerprint(value) -> str:
@@ -161,6 +162,7 @@ def _plan_identity(config, data: FoldData, smoke: bool) -> dict:
         "generator_sha256": sha256(data.directory / "generation.json"),
         "target_column": "D_mle",
         "oracle_column": "oracle_q_mle",
+        "evaluation_contract": EVALUATION_CONTRACT,
         "tau": float(config["decision"]["tau"]),
         "target_inventory": float(config["decision"]["target_inventory"]),
         "training_days": len(data.daily_split("train")),
@@ -186,6 +188,22 @@ def _upgradeable_partial_plan(existing: dict, current: dict) -> bool:
         return False
     left["seeds"] = dict(left["seeds"])
     left["seeds"]["LQR"] = right["seeds"]["LQR"]
+    return left == right
+
+
+def _upgradeable_evaluation_plan(existing: dict, current: dict) -> bool:
+    """Allow the completed Oracle-normalized output to migrate without refitting."""
+
+    left = {key: existing.get(key) for key in current if key != "plan_fingerprint"}
+    right = {key: current.get(key) for key in current if key != "plan_fingerprint"}
+    left.pop("evaluation_contract", None)
+    right.pop("evaluation_contract", None)
+    if left.get("methods") == right.get("methods"):
+        return left == right
+    legacy_methods = [method for method in right["methods"] if method != "PerfectForesight"]
+    if left.get("methods") != legacy_methods:
+        return False
+    left["methods"] = right["methods"]
     return left == right
 
 
@@ -360,6 +378,7 @@ def _prediction_frame(
         for seed, values in zip(_method_seeds(method, config, smoke), predictions[method], strict=True):
             columns[f"{method}__seed_{seed}"] = values
     columns["Oracle"] = predictions["Oracle"][0]
+    columns["PerfectForesight"] = predictions["PerfectForesight"][0]
     return pd.DataFrame(columns)
 
 
@@ -388,13 +407,18 @@ def run_synthetic_mle_performance(config, smoke: bool = False, *, skip_methods=(
             else:
                 raise ValueError(f"Incompatible synthetic-performance method subset exists: {output}")
         else:
-            raise ValueError(f"Incompatible synthetic-performance output exists: {output}")
+            if manifest.get("complete") and _upgradeable_evaluation_plan(manifest, plan):
+                manifest_path.unlink()
+            else:
+                raise ValueError(f"Incompatible synthetic-performance output exists: {output}")
     output.mkdir(parents=True, exist_ok=True)
     plan_path = output / "plan.json"
     if plan_path.is_file():
         existing = json.loads(plan_path.read_text(encoding="utf-8"))
         if existing.get("plan_fingerprint") != plan["plan_fingerprint"]:
-            if _upgradeable_partial_plan(existing, plan):
+            if _upgradeable_partial_plan(existing, plan) or _upgradeable_evaluation_plan(
+                existing, plan
+            ):
                 save_json(plan_path, plan)
             else:
                 raise ValueError(f"Incompatible partial synthetic-performance output exists: {output}")
@@ -408,6 +432,7 @@ def run_synthetic_mle_performance(config, smoke: bool = False, *, skip_methods=(
     predictions: dict[str, np.ndarray] = {
         "SAA": np.full((1, len(diagnostic)), saa, dtype=float),
         "Oracle": diagnostic.oracle_q_mle.to_numpy(float)[None, :],
+        "PerfectForesight": diagnostic.D.to_numpy(float)[None, :],
     }
     for method in learning_methods:
         predictions[method] = np.vstack(
@@ -432,7 +457,7 @@ def run_synthetic_mle_performance(config, smoke: bool = False, *, skip_methods=(
         predictions["Oracle"][0],
         tau,
         target,
-        require_oracle_improvement=not smoke,
+        require_perfect_foresight_improvement=not smoke,
     )
     evaluation["summary"].to_csv(output / "summary.csv", index=False)
     seed_metrics = evaluation["seed_metrics"].copy()
@@ -465,7 +490,14 @@ def run_synthetic_mle_performance(config, smoke: bool = False, *, skip_methods=(
             "output": str(output),
             "executed_learning_methods": list(learning_methods),
             "skipped_learning_methods": list(skipped_methods),
-            "metrics": ["MeanCost", "Pinball", "Coverage_0.9", "SL_280", "P_SAA", "P_Oracle"],
+            "metrics": ["MeanCost", "Pinball", "Coverage_0.9", "SL_280", "P"],
+            "performance_ratio": {
+                "name": "P",
+                "formula": "(C_SAA-C_method)/(C_SAA-C_PerfectForesight)",
+                "lower_anchor": "SAA",
+                "upper_anchor": "PerfectForesight",
+                "conditional_oracle_role": "evaluated_method",
+            },
             "bootstrap": {
                 "type": bootstrap["bootstrap_type"],
                 "replicates": 100

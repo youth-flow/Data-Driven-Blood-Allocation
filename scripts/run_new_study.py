@@ -413,7 +413,7 @@ def _run_bridge(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
         "stage": "performance",
         "dgp": "EC-MoPE-MLE",
         "output": str(output),
-        "methods": ["SAA", *executed, "Oracle"],
+        "methods": ["SAA", *executed, "Oracle", "PerfectForesight"],
         "skipped_methods": list(skipped),
     }
 

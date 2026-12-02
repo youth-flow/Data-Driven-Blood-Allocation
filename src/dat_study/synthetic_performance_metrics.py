@@ -17,7 +17,7 @@ from .evaluation import daily_decision_metrics, higher_quantile, holm_adjust
 
 
 DAILY_METRICS = ("MeanCost", "Pinball", "Coverage", "SL")
-P_METRICS = ("P_SAA", "P_Oracle")
+P_METRICS = ("P",)
 
 
 def _prediction_matrix(values, days: int, name: str) -> np.ndarray:
@@ -31,24 +31,27 @@ def _prediction_matrix(values, days: int, name: str) -> np.ndarray:
     return matrix
 
 
-def _reference_ratios(
+def _perfect_foresight_ratio(
     method_cost,
     saa_cost,
-    oracle_cost,
+    perfect_foresight_cost,
     *,
     tolerance=1e-12,
-    require_oracle_improvement=True,
+    require_perfect_foresight_improvement=True,
 ):
-    method_cost, saa_cost, oracle_cost = map(float, (method_cost, saa_cost, oracle_cost))
-    if not np.isfinite([method_cost, saa_cost, oracle_cost]).all():
+    method_cost, saa_cost, perfect_foresight_cost = map(
+        float, (method_cost, saa_cost, perfect_foresight_cost)
+    )
+    if not np.isfinite([method_cost, saa_cost, perfect_foresight_cost]).all():
         raise ValueError("Synthetic reference costs must be finite")
-    oracle_gap = saa_cost - oracle_cost
-    if saa_cost <= tolerance:
-        raise ValueError("Synthetic SAA cost must be positive")
-    if oracle_gap <= tolerance and require_oracle_improvement:
-        raise ValueError("Synthetic Oracle must improve strictly on SAA")
-    numerator = saa_cost - method_cost
-    return numerator / saa_cost, numerator / oracle_gap if oracle_gap > tolerance else np.nan
+    perfect_foresight_gap = saa_cost - perfect_foresight_cost
+    if perfect_foresight_gap <= tolerance and require_perfect_foresight_improvement:
+        raise ValueError("Synthetic perfect foresight must improve strictly on SAA")
+    return (
+        (saa_cost - method_cost) / perfect_foresight_gap
+        if perfect_foresight_gap > tolerance
+        else np.nan
+    )
 
 
 def evaluate_synthetic_methods(
@@ -61,9 +64,9 @@ def evaluate_synthetic_methods(
     target: float,
     *,
     prediction_bounds: tuple[float, float] = (0.0, 70.0),
-    require_oracle_improvement: bool = True,
+    require_perfect_foresight_improvement: bool = True,
 ):
-    """Evaluate methods against common SAA and conditional-Oracle references.
+    """Evaluate methods against SAA, conditional Oracle, and perfect foresight.
 
     ``predictions[name]`` may be a day vector (deterministic method) or a
     seed-by-day matrix.  For a stochastic method, each seed first produces its
@@ -95,14 +98,17 @@ def evaluate_synthetic_methods(
         **{name: _prediction_matrix(value, len(d), name) for name, value in predictions.items()},
         "SAA": np.full((1, len(d)), saa_quantile, dtype=float),
         "Oracle": oracle,
+        "PerfectForesight": d[None, :],
     }
-    if len(all_predictions) != len(predictions) + 2:
-        raise ValueError("Method names SAA and Oracle are reserved references")
+    if len(all_predictions) != len(predictions) + 3:
+        raise ValueError("Method names SAA, Oracle, and PerfectForesight are reserved references")
 
     daily: dict[str, dict[str, np.ndarray]] = {}
     per_seed: dict[str, list[dict[str, float]]] = {}
     for name, matrix in all_predictions.items():
-        clipped = np.clip(matrix, lower, upper)
+        # The common bound constrains learned demand predictions, not the
+        # clairvoyant action that observes the realized demand before deciding.
+        clipped = matrix if name == "PerfectForesight" else np.clip(matrix, lower, upper)
         rows = [daily_decision_metrics(row, d, inv, tau, target) for row in clipped]
         daily[name] = {
             metric: np.mean(np.stack([row[metric] for row in rows]), axis=0)
@@ -114,22 +120,27 @@ def evaluate_synthetic_methods(
 
     saa_cost = float(np.mean(daily["SAA"]["MeanCost"]))
     oracle_cost = float(np.mean(daily["Oracle"]["MeanCost"]))
-    _reference_ratios(
-        oracle_cost,
+    perfect_foresight_daily = np.asarray(daily["PerfectForesight"]["MeanCost"])
+    perfect_foresight_cost = float(np.mean(perfect_foresight_daily))
+    _perfect_foresight_ratio(
+        perfect_foresight_cost,
         saa_cost,
-        oracle_cost,
-        require_oracle_improvement=require_oracle_improvement,
+        perfect_foresight_cost,
+        require_perfect_foresight_improvement=require_perfect_foresight_improvement,
     )
+    for name, metrics in daily.items():
+        if np.any(np.asarray(metrics["MeanCost"]) < perfect_foresight_daily - 1e-10):
+            raise ValueError(f"{name} beats perfect foresight on a realized day")
     coverage_name = f"Coverage_{tau:g}"
     service_name = f"SL_{target:g}"
     summary_rows, seed_rows = [], []
     for name, metrics in daily.items():
         method_cost = float(np.mean(metrics["MeanCost"]))
-        p_saa, p_oracle = _reference_ratios(
+        p_value = _perfect_foresight_ratio(
             method_cost,
             saa_cost,
-            oracle_cost,
-            require_oracle_improvement=require_oracle_improvement,
+            perfect_foresight_cost,
+            require_perfect_foresight_improvement=require_perfect_foresight_improvement,
         )
         row = {
             "method": name,
@@ -139,16 +150,15 @@ def evaluate_synthetic_methods(
             "Pinball": float(np.mean(metrics["Pinball"])),
             coverage_name: float(np.mean(metrics["Coverage"])),
             service_name: float(np.mean(metrics["SL"])),
-            "P_SAA": float(p_saa),
-            "P_Oracle": float(p_oracle),
+            "P": float(p_value),
         }
         seed_values = []
         for seed_index, seed_metric in enumerate(per_seed[name]):
-            seed_p_saa, seed_p_oracle = _reference_ratios(
+            seed_p = _perfect_foresight_ratio(
                 seed_metric["MeanCost"],
                 saa_cost,
-                oracle_cost,
-                require_oracle_improvement=require_oracle_improvement,
+                perfect_foresight_cost,
+                require_perfect_foresight_improvement=require_perfect_foresight_improvement,
             )
             seed_row = {
                 "method": name,
@@ -157,8 +167,7 @@ def evaluate_synthetic_methods(
                 "Pinball": seed_metric["Pinball"],
                 coverage_name: seed_metric["Coverage"],
                 service_name: seed_metric["SL"],
-                "P_SAA": float(seed_p_saa),
-                "P_Oracle": float(seed_p_oracle),
+                "P": float(seed_p),
             }
             seed_values.append(seed_row)
             seed_rows.append(seed_row)
@@ -177,6 +186,7 @@ def evaluate_synthetic_methods(
         "saa_quantile": float(saa_quantile),
         "saa_cost": saa_cost,
         "oracle_cost": oracle_cost,
+        "perfect_foresight_cost": perfect_foresight_cost,
     }
 
 
@@ -222,7 +232,8 @@ def paired_iid_bootstrap(
     summary = evaluation.get("summary")
     if not isinstance(daily, Mapping) or not isinstance(summary, pd.DataFrame):
         raise ValueError("Invalid synthetic evaluation payload")
-    if reference not in daily or "SAA" not in daily or "Oracle" not in daily:
+    required_references = {"SAA", "Oracle", "PerfectForesight"}
+    if reference not in daily or not required_references.issubset(daily):
         raise ValueError("Synthetic bootstrap references are missing")
     lengths = {len(np.asarray(metrics["MeanCost"])) for metrics in daily.values()}
     if len(lengths) != 1:
@@ -232,7 +243,9 @@ def paired_iid_bootstrap(
     if days <= 0 or replicates <= 0 or chunk_size <= 0:
         raise ValueError("Invalid synthetic bootstrap dimensions")
     if comparison_methods is None:
-        comparison_methods = tuple(name for name in daily if name not in {reference, "SAA", "Oracle"})
+        comparison_methods = tuple(
+            name for name in daily if name not in {reference, *required_references}
+        )
     comparisons = tuple(comparison_methods)
     if len(set(comparisons)) != len(comparisons) or any(name not in daily for name in comparisons):
         raise ValueError("Invalid synthetic comparison methods")
@@ -246,20 +259,24 @@ def paired_iid_bootstrap(
         width = min(chunk_size, replicates - start)
         indices = rng.integers(0, days, size=(width, days))
         saa_cost = np.asarray(daily["SAA"]["MeanCost"])[indices].mean(axis=1)
-        oracle_cost = np.asarray(daily["Oracle"]["MeanCost"])[indices].mean(axis=1)
-        oracle_gap = saa_cost - oracle_cost
+        perfect_foresight_cost = np.asarray(daily["PerfectForesight"]["MeanCost"])[
+            indices
+        ].mean(axis=1)
+        perfect_foresight_gap = saa_cost - perfect_foresight_cost
         reference_cost = np.asarray(daily[reference]["MeanCost"])[indices].mean(axis=1)
         for name, metrics in daily.items():
             cost = np.asarray(metrics["MeanCost"])[indices].mean(axis=1)
             for metric in DAILY_METRICS:
                 values = np.asarray(metrics[metric])[indices].mean(axis=1)
                 metric_draws[name][metric].append(values)
-            p_saa = np.full(width, np.nan)
-            p_oracle = np.full(width, np.nan)
-            np.divide(saa_cost - cost, saa_cost, out=p_saa, where=saa_cost > 1e-12)
-            np.divide(saa_cost - cost, oracle_gap, out=p_oracle, where=oracle_gap > 1e-12)
-            metric_draws[name]["P_SAA"].append(p_saa)
-            metric_draws[name]["P_Oracle"].append(p_oracle)
+            p_value = np.full(width, np.nan)
+            np.divide(
+                saa_cost - cost,
+                perfect_foresight_gap,
+                out=p_value,
+                where=perfect_foresight_gap > 1e-12,
+            )
+            metric_draws[name]["P"].append(p_value)
         for name in comparisons:
             candidate_cost = np.asarray(daily[name]["MeanCost"])[indices].mean(axis=1)
             difference_draws[name].append(reference_cost - candidate_cost)
@@ -272,8 +289,7 @@ def paired_iid_bootstrap(
         "Pinball": "Pinball",
         "Coverage": coverage_name,
         "SL": service_name,
-        "P_SAA": "P_SAA",
-        "P_Oracle": "P_Oracle",
+        "P": "P",
     }
     interval_rows = []
     for name, draws in metric_draws.items():
