@@ -1,4 +1,4 @@
-"""Training-period density stacking for L-PTO, NN-PTO, and Set-PTO."""
+"""EC-MoPE: empirically calibrated mixture of predictive experts."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from .runtime import loader, to_device
 from .tabular import PsiFeatures
 
 
-PROTOCOL_VERSION = "pto_mix_train_mle_v1"
+PROTOCOL_VERSION = "ec_mope_weight_fit_v1"
 FAMILIES = ("L-PTO", "NN-PTO", "Set-PTO")
 
 
@@ -97,7 +97,7 @@ def _l_pto_log_density(data, config, iid_root, manifest, counts):
     state = _trusted_artifact(path, iid_root, manifest)
     model = model_backend("L-PTO", "model").LinearNB2.from_state(state)
     if not np.isclose(float(model.demand_unit), 0.5, rtol=0.0, atol=1e-12):
-        raise ValueError("PTO-Mix requires the common half-unit demand grid")
+        raise ValueError("EC-MoPE requires the common half-unit demand grid")
     features = PsiFeatures().fit(data).transform(data, data.daily_split("train"))
     values = nb2_logpmf(counts, model.mean(features), model.dispersion)
     return values, {"seeds": [seed], "artifacts": {str(seed): sha256(path)}}
@@ -172,7 +172,7 @@ def training_family_log_densities(config, data):
     iid_root = _path(config["output"]["root"]) / "real" / "iid-seven"
     manifest_path = iid_root / "manifest.json"
     if not manifest_path.is_file():
-        raise FileNotFoundError("Run real --group iid-seven before fitting PTO-Mix weights")
+        raise FileNotFoundError("Run real --group iid-seven before fitting EC-MoPE weights")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if (
         not manifest.get("complete")
@@ -180,18 +180,18 @@ def training_family_log_densities(config, data):
         or manifest.get("config_hash") != config.get("_meta", {}).get("config_hash")
         or not set(FAMILIES) <= set(manifest.get("methods", ()))
     ):
-        raise ValueError("IID-seven artifacts are incompatible with PTO-Mix")
+        raise ValueError("IID-seven artifacts are incompatible with EC-MoPE")
     demand = data.daily_split("train").D.to_numpy(np.float64)
     counts = demand / 0.5
     if not np.allclose(counts, np.rint(counts), rtol=0.0, atol=1e-8):
-        raise ValueError("PTO-Mix training demand does not lie on the half-unit grid")
+        raise ValueError("EC-MoPE training demand does not lie on the half-unit grid")
     counts = np.rint(counts)
     l_values, l_source = _l_pto_log_density(data, config, iid_root, manifest, counts)
     nn_values, nn_source = _nn_pto_log_density(data, config, iid_root, manifest, counts)
     set_values, set_source = _set_pto_log_density(data, config, iid_root, manifest, counts)
     matrix = np.column_stack([l_values, nn_values, set_values])
     if matrix.shape != (len(demand), 3) or not np.isfinite(matrix).all():
-        raise RuntimeError("PTO-Mix produced invalid training log densities")
+        raise RuntimeError("EC-MoPE produced invalid training log densities")
     return matrix, {
         "source_iid_seven": str(iid_root),
         "source_manifest_sha256": sha256(manifest_path),
@@ -203,11 +203,36 @@ def training_family_log_densities(config, data):
     }
 
 
-def fit_pto_mixture(config, smoke=False) -> Path:
-    """Estimate both two-parameter weight representations on training days."""
+def build_ec_mope_variants(result) -> dict:
+    """Build the MLE-weighted and fixed equal-weight EC-MoPE variants."""
+
+    mle_weights = np.asarray(result["direct"]["weights"], dtype=np.float64)
+    if (
+        mle_weights.shape != (len(FAMILIES),)
+        or not np.isfinite(mle_weights).all()
+        or (mle_weights < 0.0).any()
+        or not np.isclose(mle_weights.sum(), 1.0, rtol=0.0, atol=1e-10)
+    ):
+        raise ValueError("EC-MoPE MLE weights must lie on the three-expert simplex")
+    return {
+        "EC-MoPE-MLE": {
+            "weights": mle_weights.tolist(),
+            "free_weight_parameters": 2,
+            "weight_source": "training_in_sample_simplex_mle",
+        },
+        "EC-MoPE-EW": {
+            "weights": [1.0 / len(FAMILIES)] * len(FAMILIES),
+            "free_weight_parameters": 0,
+            "weight_source": "fixed_equal_weights",
+        },
+    }
+
+
+def fit_ec_mope(config, smoke=False) -> Path:
+    """Fit and save the MLE-weighted and equal-weight EC-MoPE variants."""
 
     if bool(smoke) != _is_smoke_runtime(config):
-        raise ValueError("Smoke PTO-Mix fits must use the isolated smoke namespace")
+        raise ValueError("Smoke EC-MoPE fits must use the isolated smoke namespace")
     data = FoldData(_path(config["data"]["processed_root"]) / config["data"]["fold"])
     log_densities, provenance = training_family_log_densities(config, data)
     result = fit_three_component_mixture(log_densities, labels=FAMILIES)
@@ -215,7 +240,7 @@ def fit_pto_mixture(config, smoke=False) -> Path:
         label: float(log_densities[:, index].sum()) for index, label in enumerate(FAMILIES)
     }
     equal_total = float((logsumexp(log_densities, axis=1) - math.log(3.0)).sum())
-    output = _path(config["output"]["root"]) / "real" / "pto-mix" / "weights.json"
+    output = _path(config["output"]["root"]) / "real" / "ec-mope" / "weights.json"
     payload = {
         "complete": True,
         "protocol_version": PROTOCOL_VERSION,
@@ -224,7 +249,7 @@ def fit_pto_mixture(config, smoke=False) -> Path:
         "training_days": int(len(log_densities)),
         "demand_unit": 0.5,
         "families": list(FAMILIES),
-        "free_weight_parameters": 2,
+        "variants": build_ec_mope_variants(result),
         "component_parameters": "frozen_iid_seven_fits",
         "single_family_total_log_likelihood": single_total,
         "equal_weight_total_log_likelihood": equal_total,
@@ -240,8 +265,9 @@ def fit_pto_mixture(config, smoke=False) -> Path:
 __all__ = [
     "FAMILIES",
     "PROTOCOL_VERSION",
+    "build_ec_mope_variants",
     "equal_seed_log_density",
-    "fit_pto_mixture",
+    "fit_ec_mope",
     "nb2_logpmf",
     "training_family_log_densities",
 ]

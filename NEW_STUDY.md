@@ -31,7 +31,7 @@ python scripts/run_new_study.py real --group ablation
 python scripts/run_new_study.py real --group information
 python scripts/run_new_study.py real --group iid-mdcev-saa
 python scripts/run_new_study.py real --group iid-seven
-python scripts/run_new_study.py real --group pto-mix
+python scripts/run_new_study.py real --group ec-mope
 python scripts/run_new_study.py real --group iid-nb
 python scripts/run_new_study.py real --group all
 
@@ -42,9 +42,11 @@ python scripts/run_new_study.py summarize --run <run-id-or-path>
 `MDCEV-PTO` 标记为参数选择期，2020 为独立测试期；已有 2020 MDCEV 预测经 provenance
 与哈希校验后直接复用。
 
-`pto-mix` 冻结 `iid-seven` 中的 L-PTO、NN-PTO 和 Set-PTO；NN-PTO/Set-PTO 先在密度层
+`EC-MoPE`（Empirically Calibrated Mixture of Predictive Experts，经验校准混合预测专家）
+冻结 `iid-seven` 中的 L-PTO、NN-PTO 和 Set-PTO；NN-PTO/Set-PTO 先在密度层
 等权混合五个种子，再仅用 2013--2018 的 2,171 个训练日分别估计直接单纯形权重与
-softmax 双 logit。该结果是训练期 in-sample stacking MLE，不替代后续时间 OOF 权重。
+softmax 双 logit。`EC-MoPE-MLE` 使用单纯形 MLE 权重，`EC-MoPE-EW` 固定使用三个
+专家各 $1/3$，作为只改变混合权重的对照。训练期 in-sample MLE 不替代后续时间 OOF 权重。
 
 每个执行命令均可先用全局 `--dry-run` 检查配置和派发计划。`theory`、`bridge`、`real`
 还提供 `--smoke`，仅用于接口联通检查，不形成正式结果。
