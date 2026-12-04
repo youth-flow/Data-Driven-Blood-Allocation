@@ -1,13 +1,16 @@
 from types import SimpleNamespace
 
 import numpy as np
-import pandas as pd
 import pytest
 from scipy.stats import nbinom
 
-from axid_synthetic.mech_calibration import CALENDAR_FEATURES, HISTORY_FEATURES
+from axid_synthetic.mech_calibration import (
+    PATIENT_FEATURES,
+    visible_summaries,
+)
 from dat_study.ec_mope_generator import (
-    ContextCopula,
+    ECMoPEFeatureCalibration,
+    HierarchicalEmpiricalMarginal,
     _validate_weights_provenance,
     component_weights,
     mixture_quantile,
@@ -91,38 +94,65 @@ def test_exact_mixture_quantile_matches_one_component_nb2():
     np.testing.assert_allclose(mixture_quantile(means, dispersions, [1.0, 0.0, 0.0]), expected)
 
 
-def test_context_copula_is_reproducible_and_restores_measurement_grids(tmp_path):
-    rows = 80
-    day = np.arange(rows)
-    frame = pd.DataFrame(
-        {
-            "decision_day": pd.date_range("2013-01-01", periods=rows),
-            "split": "train",
-            "supervised_eligible": True,
-            **{
-                name: np.sin(day / (index + 3)) if index < 4 else (day % 7 >= 5).astype(float)
-                for index, name in enumerate(CALENDAR_FEATURES)
-            },
-            "past_D_lag1": (day % 40) / 2,
-            "past_D_roll7_mean": (day % 70) / 7,
-            "past_D_roll7_std": 1 + (day % 11) / 3,
-            "past_D_lag7": ((day + 3) % 40) / 2,
-            "past_D_new_lag1": (day % 28) / 2,
-            "past_D_new_roll7_mean": (day % 42) / 7,
-            "past_new_applications_count_lag1": day % 31,
-            "past_new_applications_count_roll7_mean": (day % 63) / 7,
-            "It": 200 + (day % 50) / 2,
-        }
+def test_hierarchical_calibration_serializes_no_patient_rows():
+    fitted = ECMoPEFeatureCalibration(
+        fit_start="2013-01-18",
+        fit_end="2018-12-28",
+        neighbor_k=3,
+        training_days=2171,
+        visible_patients=118610,
+        processed_manifest_sha256="manifest",
+        preprocessing_state_sha256="scaler",
+        data_identity="identity",
     )
-    frame.to_csv(tmp_path / "daily_features.csv", index=False)
-    fitted = ContextCopula.fit(tmp_path, "2013-03-21")
-    calendar = frame[CALENDAR_FEATURES].to_numpy(float)[:16]
-    first = fitted.sample(np.random.default_rng(42), calendar)
-    second = fitted.sample(np.random.default_rng(42), calendar)
-    np.testing.assert_allclose(first[0], second[0])
-    np.testing.assert_allclose(first[1], second[1])
-    history, inventory = first
-    assert history.shape == (16, len(HISTORY_FEATURES))
-    np.testing.assert_allclose(history[:, [0, 3, 4]] * 2, np.rint(history[:, [0, 3, 4]] * 2))
-    np.testing.assert_allclose(history[:, [1, 5]] * 14, np.rint(history[:, [1, 5]] * 14))
-    np.testing.assert_allclose(inventory * 2, np.rint(inventory * 2))
+    payload = fitted.to_dict()
+    assert payload["protocol_version"] == "ec_mope_h_feature_calibration_v1"
+    assert payload["marginal"] == "hierarchical_empirical_recombination"
+    assert payload["raw_rows_serialized"] is False
+    assert "patients" not in payload and "daily" not in payload
+    assert ECMoPEFeatureCalibration.from_dict(payload) == fitted
+
+
+def test_hierarchical_empirical_sampler_preserves_complete_tokens_and_recomputes_summaries():
+    patients = np.zeros((7, len(PATIENT_FEATURES)), dtype=float)
+    patients[:, 0] = [1, 2, 2, 1, 3, 1, 3]
+    patients[:, 1] = np.arange(1, 8)
+    patients[:, 2] = np.arange(11, 18)
+    patients[:, 3] = np.arange(91, 98)
+    patients[:, 4] = np.arange(31, 38)
+    patients[:, 5:] = np.arange(7)[:, None]
+    marginal = HierarchicalEmpiricalMarginal(
+        calendar=np.arange(15, dtype=float).reshape(3, 5),
+        history=np.arange(24, dtype=float).reshape(3, 8),
+        inventory=np.array([200.0, 250.0, 300.0]),
+        patients=patients,
+        delta_counts=np.array([[1, 2, 0], [1, 0, 1], [1, 0, 1]], dtype=np.int32),
+        day_delta_indices=(
+            (np.array([0]), np.array([1, 2]), np.array([], dtype=int)),
+            (np.array([3]), np.array([], dtype=int), np.array([4])),
+            (np.array([5]), np.array([], dtype=int), np.array([6])),
+        ),
+        neighbors=np.array([[0, 1], [1, 0], [2, 1]], dtype=np.int32),
+    )
+    first = marginal.sample(np.random.default_rng(42), 64)
+    second = marginal.sample(np.random.default_rng(42), 64)
+    for left, right in zip(first, second):
+        np.testing.assert_allclose(left, right)
+    generated, offsets, operational, inventory = first
+    assert generated.shape[1] == len(PATIENT_FEATURES)
+    assert set(np.rint(generated[:, 0]).astype(int)) <= {1, 2, 3}
+    original_rows = {tuple(row) for row in patients}
+    assert all(tuple(row) in original_rows for row in generated)
+    actual_count_tuples = {tuple(row) for row in marginal.delta_counts}
+    donor_blocks = [
+        sorted(tuple(row) for row in patients[[*day[0], *day[1], *day[2]]])
+        for day in marginal.day_delta_indices
+    ]
+    for day in range(64):
+        token = generated[offsets[day] : offsets[day + 1]]
+        count_tuple = tuple(int(np.sum(token[:, 0] == delta)) for delta in (1, 2, 3))
+        assert count_tuple in actual_count_tuples
+        assert sorted(tuple(row) for row in token) in donor_blocks
+        np.testing.assert_allclose(operational[day, 5:14], visible_summaries(token))
+    assert all(tuple(row) in {tuple(x) for x in marginal.calendar} for row in operational[:, :5])
+    assert set(inventory) <= set(marginal.inventory)

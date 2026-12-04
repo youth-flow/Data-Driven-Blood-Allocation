@@ -1,4 +1,4 @@
-"""EC-MoPE-MLE synthetic performance experiment.
+"""EC-MoPE-H neural pretraining and optional synthetic diagnostics.
 
 Every learning method is fitted from scratch on the same synthetic training
 fold.  The one exception is the already completed first DAT seed, which is
@@ -18,6 +18,7 @@ import pandas as pd
 import torch
 
 from .config import load_config
+from .baseline_transfer import synthetic_pretraining_root
 from .data import FoldData
 from .io import save_json, sha256
 from .real_study import (
@@ -35,7 +36,7 @@ from .registry import backend as model_backend
 from .synthetic_linear_qr import fit_predict as fit_synthetic_linear_qr
 
 
-PROTOCOL_VERSION = "ec_mope_mle_performance_v1"
+PROTOCOL_VERSION = "ec_mope_h_pretraining_v1"
 EVALUATION_CONTRACT = "perfect_foresight_normalized_p_v2"
 LEARNING_METHODS = (
     "L-PTO",
@@ -49,6 +50,18 @@ LEARNING_METHODS = (
 STOCHASTIC_METHODS = frozenset(("NN-PTO", "Set-PTO", "LQR", "NN-QR", "Set-QR", "DAT"))
 REFERENCES = ("SAA", "Oracle", "PerfectForesight")
 METHODS = ("SAA", *LEARNING_METHODS, "Oracle", "PerfectForesight")
+MAIN_PRETRAIN_METHODS = ("NN-PTO", "Set-PTO", "NN-QR", "Set-QR", "DAT")
+
+
+def _main_pretraining_seeds(method: str, config) -> list[int]:
+    """Match the five real-study seeds even when the data budget is smoke-sized."""
+
+    if method not in MAIN_PRETRAIN_METHODS:
+        raise ValueError(f"Unknown EC-MoPE-H pretraining method: {method}")
+    seeds = [int(seed) for seed in config["dat"]["seeds"]]
+    if len(seeds) != 5 or len(set(seeds)) != 5:
+        raise ValueError("EC-MoPE-H main pretraining requires five unique matched seeds")
+    return seeds
 
 
 def _fingerprint(value) -> str:
@@ -137,8 +150,10 @@ def _atomic_numpy_save(path: Path, value) -> None:
 
 
 def _validate_fold(config, data: FoldData, smoke: bool) -> None:
-    if data.schema.get("schema_version") != "synthetic_ec_mope_v1":
-        raise ValueError("Synthetic performance requires an EC-MoPE fold")
+    if data.schema.get("schema_version") != "synthetic_ec_mope_h_v1":
+        raise ValueError("Synthetic pretraining requires an EC-MoPE-H fold")
+    if config["ec_mope_pretraining"]["primary_variant"] != "EC-MoPE-H":
+        raise ValueError("Main pretraining requires EC-MoPE-H as the primary variant")
     expected_train = 32 if smoke else int(config["ec_mope_pretraining"]["training_days"])
     expected_eval = 8 if smoke else int(config["ec_mope_pretraining"]["diagnostic_days"])
     train = data.daily_split("train")
@@ -273,7 +288,11 @@ def _validate_prediction(prediction, days: int, upper: float):
 def _replay_primary_dat(config, data, selected, seed: int):
     if seed != int(config["seed"]):
         return None
-    checkpoint = _path(config["dat"]["pretrained_checkpoints"]["EC-MoPE-MLE"]["full"])
+    primary = config["ec_mope_pretraining"]["primary_variant"]
+    checkpoint_value = config["dat"]["pretrained_checkpoints"].get(primary, {}).get("full")
+    if checkpoint_value is None:
+        return None
+    checkpoint = _path(checkpoint_value)
     sidecar = checkpoint.with_suffix(checkpoint.suffix + ".json")
     if not checkpoint.is_file() or not sidecar.is_file():
         return None
@@ -282,7 +301,7 @@ def _replay_primary_dat(config, data, selected, seed: int):
     expected_steps = int(config["dat"]["pretraining"]["steps"])
     if not (
         provenance.get("complete")
-        and provenance.get("pretraining_variant") == "EC-MoPE-MLE"
+        and provenance.get("pretraining_variant") == primary
         and provenance.get("structure") == "full"
         and provenance.get("target_column") == "D_mle"
         and provenance.get("data_identity") == data.identity
@@ -322,7 +341,16 @@ def _replay_primary_dat(config, data, selected, seed: int):
     }, checkpoint
 
 
-def _fit_one(method: str, seed: int, config, data, output: Path, smoke: bool):
+def _fit_one(
+    method: str,
+    seed: int,
+    config,
+    data,
+    output: Path,
+    smoke: bool,
+    *,
+    allow_replay: bool = True,
+):
     selected = _selected_config(method, config, data, seed, smoke)
     expected = _fit_identity(method, seed, selected, config, data, smoke)
     fit_dir = output / "fits" / method / str(seed)
@@ -331,7 +359,11 @@ def _fit_one(method: str, seed: int, config, data, output: Path, smoke: bool):
         return saved
 
     fit_dir.mkdir(parents=True, exist_ok=True)
-    replay = None if smoke else _replay_primary_dat(config, data, selected, seed) if method == "DAT" else None
+    replay = (
+        _replay_primary_dat(config, data, selected, seed)
+        if allow_replay and not smoke and method == "DAT"
+        else None
+    )
     if replay is None:
         if method == "LQR":
             prediction, training, artifact = fit_synthetic_linear_qr(data, selected)
@@ -382,8 +414,109 @@ def _prediction_frame(
     return pd.DataFrame(columns)
 
 
+def _main_pretraining_plan(config, data: FoldData, smoke: bool) -> dict:
+    """Identity for the minimal artifact-producing pretraining run."""
+
+    schedule = config["dat"]["pretraining"]
+    plan = {
+        "protocol_version": PROTOCOL_VERSION,
+        "role": "ec_mope_h_main_pretraining",
+        "config_hash": config.get("_meta", {}).get("config_hash"),
+        "data_identity": data.identity,
+        "generator_sha256": sha256(data.directory / "generation.json"),
+        "target_column": "D_mle",
+        "training_days": len(data.daily_split("train")),
+        "diagnostic_days": len(data.daily_split("eval")),
+        "neural_steps": 2 if smoke else int(schedule["steps"]),
+        "neural_batch_size": int(schedule["batch_size"]),
+        "methods": list(MAIN_PRETRAIN_METHODS),
+        "seeds": {
+            method: _main_pretraining_seeds(method, config) for method in MAIN_PRETRAIN_METHODS
+        },
+        "smoke": bool(smoke),
+    }
+    plan["plan_fingerprint"] = _fingerprint(plan)
+    return plan
+
+
+def run_ec_mope_h_pretraining(config, smoke: bool = False) -> Path:
+    """Fit only the five neural learners needed by the real P1 comparison.
+
+    This intentionally omits linear learners, synthetic performance metrics,
+    Oracle evaluation, and bootstrap.  Per-seed fit records remain identical to
+    those consumed by the real-data transfer code.
+    """
+
+    if bool(smoke) != _is_smoke_runtime(config):
+        raise ValueError("Smoke EC-MoPE-H pretraining must use the isolated smoke namespace")
+    data = FoldData(_path(config["ec_mope_pretraining"]["synthetic_root"]))
+    _validate_fold(config, data, smoke)
+    output = synthetic_pretraining_root(config)
+    plan = _main_pretraining_plan(config, data, smoke)
+    plan_path = output / "plan.json"
+    manifest_path = output / "manifest.json"
+
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not (
+            manifest.get("complete")
+            and manifest.get("plan_fingerprint") == plan["plan_fingerprint"]
+        ):
+            raise ValueError(f"Incompatible EC-MoPE-H pretraining output exists: {output}")
+        return output
+
+    output.mkdir(parents=True, exist_ok=True)
+    if plan_path.is_file():
+        existing = json.loads(plan_path.read_text(encoding="utf-8"))
+        if existing.get("plan_fingerprint") != plan["plan_fingerprint"]:
+            raise ValueError(f"Incompatible partial EC-MoPE-H pretraining output exists: {output}")
+    else:
+        save_json(plan_path, plan)
+
+    completed: dict[str, list[int]] = {}
+    for method in MAIN_PRETRAIN_METHODS:
+        seeds = _main_pretraining_seeds(method, config)
+        for seed in seeds:
+            _fit_one(
+                method,
+                seed,
+                config,
+                data,
+                output,
+                smoke,
+                allow_replay=False,
+            )
+        completed[method] = seeds
+
+    artifacts = {
+        str(path.relative_to(output)): sha256(path)
+        for path in output.rglob("*")
+        if path.is_file() and path.name != "manifest.json"
+    }
+    save_json(
+        manifest_path,
+        {
+            **plan,
+            "complete": True,
+            "output": str(output),
+            "completed": completed,
+            "omitted_as_redundant": [
+                "L-PTO",
+                "LQR",
+                "SAA",
+                "Oracle",
+                "PerfectForesight",
+                "synthetic_metrics",
+                "bootstrap",
+            ],
+            "artifacts": artifacts,
+        },
+    )
+    return output
+
+
 def run_synthetic_mle_performance(config, smoke: bool = False, *, skip_methods=()) -> Path:
-    """Fit and evaluate the frozen SAA/PTO/QR/DAT comparison on EC-MoPE-MLE."""
+    """Optional full synthetic diagnostic comparison on EC-MoPE-H."""
 
     if bool(smoke) != _is_smoke_runtime(config):
         raise ValueError("Smoke synthetic performance must use the isolated smoke namespace")
@@ -391,7 +524,7 @@ def run_synthetic_mle_performance(config, smoke: bool = False, *, skip_methods=(
     _validate_fold(config, data, smoke)
     learning_methods = _active_learning_methods(skip_methods)
     skipped_methods = tuple(method for method in LEARNING_METHODS if method not in learning_methods)
-    output = _path(config["output"]["root"]) / "synthetic" / "mle-performance"
+    output = _path(config["output"]["root"]) / "synthetic" / "ec-mope-h-performance"
     plan = _plan_identity(config, data, smoke)
     plan["plan_fingerprint"] = _fingerprint(plan)
     manifest_path = output / "manifest.json"
@@ -518,7 +651,9 @@ def run_synthetic_mle_performance(config, smoke: bool = False, *, skip_methods=(
 
 __all__ = [
     "LEARNING_METHODS",
+    "MAIN_PRETRAIN_METHODS",
     "METHODS",
     "PROTOCOL_VERSION",
+    "run_ec_mope_h_pretraining",
     "run_synthetic_mle_performance",
 ]

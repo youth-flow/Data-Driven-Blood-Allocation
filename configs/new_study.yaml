@@ -7,15 +7,12 @@ data:
   fold: study2019_2020
   train_start: 2013-01-18
   train_end: 2018-12-28
-  train_validation_gap_start: 2018-12-29
-  train_validation_gap_end: 2018-12-31
-  validation_start: 2019-01-01
-  validation_end: 2019-12-28
-  validation_test_gap_start: 2019-12-29
-  validation_test_gap_end: 2019-12-31
-  test_start: 2020-01-01
-  test_end: 2020-11-30
-  training_protocol: train_2013_2018_validate_2019_test_2020
+  train_test_gap_start: 2018-12-29
+  train_test_gap_end: 2018-12-31
+  test_start: 2019-01-01
+  test_end: 2019-12-28
+  source_test_role: validation
+  training_protocol: train_2013_2018_test_2019_fixed_final
   patient_dim: 17
   operational_day_dim: 22
   inventory_dim: 1
@@ -48,6 +45,7 @@ mech:
   selection:
     metric: MeanCost
     eligibility: formal_MLE_converged
+    period: ["2019-01-01", "2019-12-28"]
     rank_candidates: [0, 1, 2, 4, 8]
     gamma_anchor_candidates: [2.0, 3.0, 4.0, 4.5, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0]
     screen_draws: 512
@@ -79,8 +77,9 @@ ec_mope_pretraining:
   role: synthetic_pretraining_only
   weights_artifact: outputs/new/real/ec-mope/weights.json
   expert_artifact_root: outputs/new/real/iid-seven
-  feature_calibration_artifact: outputs/new/artifacts/ec_mope_feature_calibration_train2013_2018.json
-  synthetic_root: outputs/new/artifacts/ec_mope_pretraining_train2013_2018
+  feature_calibration_artifact: outputs/new/artifacts/ec_mope_h_feature_calibration_train2013_2018.json
+  synthetic_root: outputs/new/artifacts/ec_mope_h_pretraining_train2013_2018
+  hierarchical_neighbor_k: 3
   training_days: 262144
   diagnostic_days: 4096
   feature_seed: 2026111401
@@ -89,22 +88,15 @@ ec_mope_pretraining:
   expert_batch_size: 512
   demand_unit: 0.5
   patient_count_upper: 136
-  primary_variant: EC-MoPE-MLE
-  robustness_variant: EC-MoPE-EW
-  common_random_numbers: true
+  primary_variant: EC-MoPE-H
+  common_random_numbers: false
 
 dat:
   config: DAT/configs/main.yaml
   config_sha256: 3aac736f3c35b221e082b3c51619db025dce2f4ed2661dab2b5fafa3f1a1dba9
   pretrained_checkpoints:
-    EC-MoPE-MLE:
-      full: outputs/new/artifacts/dat_ec_mope_mle_pretrained_train2013_2018_full.pt
-      no_self_attention: outputs/new/artifacts/dat_ec_mope_mle_pretrained_train2013_2018_no_self_attention.pt
-      no_day_query: outputs/new/artifacts/dat_ec_mope_mle_pretrained_train2013_2018_no_day_query.pt
-      mean_pool: outputs/new/artifacts/dat_ec_mope_mle_pretrained_train2013_2018_mean_pool.pt
-      sum_pool: outputs/new/artifacts/dat_ec_mope_mle_pretrained_train2013_2018_sum_pool.pt
-    EC-MoPE-EW:
-      full: outputs/new/artifacts/dat_ec_mope_ew_pretrained_train2013_2018_full.pt
+    EC-MoPE-H:
+      full: outputs/new/artifacts/dat_ec_mope_h_pretrained_train2013_2018_full.pt
   pretraining:
     steps: 4096
     batch_size: 512
@@ -127,6 +119,7 @@ dat:
   real_training:
     steps: 800
     batch_size: 64
+    checkpoint_policy: fixed_final
     warmup_steps: 80
     warmup_start_lr: 0.00001
     weight_decay: 0.0001

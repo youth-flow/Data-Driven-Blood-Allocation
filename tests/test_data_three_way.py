@@ -3,7 +3,7 @@ import json
 import pandas as pd
 import pytest
 
-from dat_study.data import DailySets, FoldData
+from dat_study.data import DailySets, FoldData, TestWindowView as _TestWindowView
 from dat_study.io import sha256
 
 
@@ -121,3 +121,17 @@ def test_three_way_fold_rejects_overlapping_temporal_boundaries(tmp_path):
 
     with pytest.raises(ValueError, match="strictly time ordered"):
         FoldData(folder)
+
+
+def test_test_window_view_exposes_2019_only_and_hides_2020(tmp_path):
+    source = FoldData(_three_way_fold(tmp_path / "fold"))
+    data = _TestWindowView(source, "validation", "2019-01-01", "2019-01-01")
+
+    assert data.evaluation_roles == ("test",)
+    assert data.eval_role == "test"
+    assert data.daily_split("test").decision_day.dt.strftime("%Y-%m-%d").tolist() == ["2019-01-01"]
+    assert data.daily_split("eval").decision_day.equals(data.daily_split("test").decision_day)
+    assert data.order_split("test").order_key.tolist() == ["validation"]
+    assert not data.daily.decision_day.dt.year.eq(2020).any()
+    with pytest.raises(ValueError, match="only train and test"):
+        data.daily_split("validation")

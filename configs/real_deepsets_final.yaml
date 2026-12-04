@@ -1,0 +1,73 @@
+schema_version: 1
+study_name: real_deepsets_final_v1
+output_root: outputs/real_deepsets_final_v1
+
+data:
+  processed_root: Data/processed_study2019_2020/study2019_2020
+  source_test_role: validation
+  train_start: "2013-01-18"
+  train_end: "2018-12-28"
+  test_start: "2019-01-01"
+  test_end: "2019-12-28"
+
+decision:
+  tau: 0.9
+  target_inventory: 280.0
+
+training:
+  estimator_seeds: [20261130, 20261131, 20261132, 20261133, 20261134]
+  batch_size: 64
+  steps: 800
+  warmup_steps: 50
+  qr_learning_rate: 0.001
+  qr_minimum_lr: 0.0001
+  pto_learning_rate: 0.0005
+  pto_minimum_lr: 0.00005
+  warmup_start_lr: 0.00001
+  adam_betas: [0.9, 0.999]
+  adam_epsilon: 0.00000001
+  weight_decay: 0.0001
+  gradient_clip: 1.0
+  device: cuda
+  deterministic: true
+
+models:
+  hidden_width: 32
+  pooling: mean
+  pto_families: [normal, lognormal]
+  pto_scale_floor: 0.0001
+  flat:
+    convolution_draws: 16384
+    convolution_seed: 2026120304
+    convolution_batch_size: 64
+
+wsaa:
+  neighborhood:
+    neighbor_rule: ceil_sqrt_train_n
+    algorithm: brute
+    metric: euclidean
+    kernel: adaptive_tricubic
+    query_batch_size: 512
+    n_jobs: 10
+  rf:
+    n_estimators: 500
+    criterion: squared_error
+    bootstrap: true
+    max_features: 5
+    max_depth: null
+    min_samples_leaf: 24
+    min_samples_split: 48
+    max_leaf_nodes: null
+    min_impurity_decrease: 0.0
+    ccp_alpha: 0.0
+    oob_score: false
+    n_jobs: 10
+    prediction_threads: 10
+
+inference:
+  prediction_batch_size: 512
+  bootstrap_replicates: 10000
+  bootstrap_seed: 2026120401
+  bootstrap_block_days: [7, 14]
+  confidence_level: 0.95
+  holm_alpha: 0.05

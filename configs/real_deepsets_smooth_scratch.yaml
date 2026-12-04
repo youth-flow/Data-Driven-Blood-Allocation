@@ -1,0 +1,14 @@
+schema_version: 1
+study_name: real_deepsets_smooth_scratch_v1
+
+# This experiment is real-data only.  It inherits the frozen real split,
+# architecture, optimizer, seeds, and evaluation contract from the base file.
+base_config: configs/real_deepsets_final.yaml
+output_root: outputs/real_deepsets_smooth_scratch_v1
+exact_baseline_root: outputs/real_deepsets_final_v1
+
+smooth:
+  methods: [qhuber, softplus, gaussian]
+  bandwidth_rule: robust_sd_n_minus_one_third
+  iqr_normalizer: 1.349
+

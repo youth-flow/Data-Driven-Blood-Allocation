@@ -31,32 +31,13 @@ def _json(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
 
 
-def _calibration_trees_compatible(left: Any, right: Any) -> bool:
-    """Compare repeated deterministic fits without requiring bitwise-identical floats."""
-
-    if isinstance(left, Mapping) and isinstance(right, Mapping):
-        return left.keys() == right.keys() and all(
-            _calibration_trees_compatible(left[key], right[key]) for key in left
-        )
-    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
-        return len(left) == len(right) and all(
-            _calibration_trees_compatible(a, b) for a, b in zip(left, right, strict=True)
-        )
-    if isinstance(left, bool) or isinstance(right, bool):
-        return left is right
-    if isinstance(left, int) or isinstance(right, int):
-        return left == right
-    if isinstance(left, float) and isinstance(right, float):
-        return math.isclose(left, right, rel_tol=1e-4, abs_tol=5e-6)
-    return left == right
-
-
 def _runtime_config(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     """Keep every smoke artifact physically separate from formal outputs."""
     selected = deepcopy(config)
     if not bool(getattr(args, "smoke", False)):
         return selected
-    root = Path(selected["output"]["root"]) / "smoke"
+    smoke_namespace = "smoke-h" if getattr(args, "command", None) == "ec-mope-h" else "smoke"
+    root = Path(selected["output"]["root"]) / smoke_namespace
     artifacts = root / "artifacts"
     selected["output"].update(root=str(root), artifact_dir=str(artifacts))
     selected["mech"].update(
@@ -64,8 +45,8 @@ def _runtime_config(config: Mapping[str, Any], args: argparse.Namespace) -> dict
         mdcev_artifact=str(artifacts / Path(selected["mech"]["mdcev_artifact"]).name),
     )
     selected["ec_mope_pretraining"].update(
-        feature_calibration_artifact=str(artifacts / "ec_mope_feature_calibration.json"),
-        synthetic_root=str(artifacts / "ec_mope_pretraining"),
+        feature_calibration_artifact=str(artifacts / "ec_mope_h_feature_calibration.json"),
+        synthetic_root=str(artifacts / "ec_mope_h_pretraining"),
     )
     selected["dat"]["pretrained_checkpoints"] = {
         mixture: {variant: str(artifacts / Path(path).name) for variant, path in paths.items()}
@@ -87,11 +68,9 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
         "config_hash": config["_meta"]["config_hash"],
         "processed_fold": str(_processed_fold(config)),
         "train_window": [str(config["data"]["train_start"]), str(config["data"]["train_end"])],
-        "validation_window": [
-            str(config["data"]["validation_start"]),
-            str(config["data"]["validation_end"]),
-        ],
         "test_window": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
+        "validation_used": False,
+        "checkpoint_policy": config["dat"]["real_training"]["checkpoint_policy"],
         "tau": float(config["decision"]["tau"]),
         "target_inventory": float(config["decision"]["target_inventory"]),
         "synthetic_pretrain_days": int(config["ec_mope_pretraining"]["training_days"]),
@@ -132,7 +111,6 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
             feature_calibration=config["ec_mope_pretraining"]["feature_calibration_artifact"],
             synthetic_root=config["ec_mope_pretraining"]["synthetic_root"],
             ec_mope_primary_variant=config["ec_mope_pretraining"]["primary_variant"],
-            ec_mope_robustness_variant=config["ec_mope_pretraining"]["robustness_variant"],
             common_random_numbers=bool(config["ec_mope_pretraining"]["common_random_numbers"]),
             pretrained_checkpoints=config["dat"]["pretrained_checkpoints"],
             smoke=bool(args.smoke),
@@ -141,20 +119,32 @@ def build_plan(config: Mapping[str, Any], args: argparse.Namespace) -> dict[str,
         selected = list(REAL_GROUPS) if args.group == "all" else [args.group]
         if args.group == "dat-full":
             protocols = ["P2-DAT-FULL-FT"]
-        elif args.group == "iid-mdcev-saa":
-            protocols = ["IID-MDCEV-SAA"]
-        elif args.group == "iid-nb":
-            protocols = ["IID-NB-MDCEV-SAA-EXPLORATORY"]
-        elif args.group == "iid-seven":
-            protocols = ["IID-SEVEN-PLUS-MDCEV"]
         elif args.group == "ec-mope":
             protocols = ["EC-MoPE-WEIGHT-FIT"]
         else:
             protocols = [next(key for key, value in GROUP_IDS.items() if value == group) for group in selected]
         common.update(
-            scope="heldout_2020_real_data",
+            scope="heldout_2019_real_data_fixed_final",
             group=args.group,
             protocols=protocols,
+            smoke=bool(args.smoke),
+        )
+    elif args.command == "ec-mope-h":
+        common.update(
+            scope="ec_mope_h_primary_pipeline",
+            stages=["calibrate", "generate", "main_pretraining", "real_P1_comparison"],
+            pretraining_methods=["NN-PTO", "Set-PTO", "NN-QR", "Set-QR", "DAT"],
+            omitted_as_redundant=[
+                "expert_refit",
+                "weight_refit",
+                "EC-MoPE-EW",
+                "L-PTO synthetic pretraining",
+                "LQR synthetic pretraining",
+                "synthetic performance evaluation",
+                "P2",
+                "P3",
+                "MDCEV",
+            ],
             smoke=bool(args.smoke),
         )
     elif args.command == "summarize":
@@ -217,35 +207,43 @@ def _run_theory(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
 
 
 def _bridge_calibrate(config: Mapping[str, Any]) -> Any:
-    from axid_synthetic.mech_calibration import MECHCalibration
+    from dat_study.data import FoldData
     from dat_study.ec_mope_generator import ECMoPEFeatureCalibration, calibrate_ec_mope_features
 
-    mech_output = Path(config["mech"]["calibration_artifact"])
     ec_output = Path(config["ec_mope_pretraining"]["feature_calibration_artifact"])
-    if mech_output.is_file():
-        mech_fitted = MECHCalibration.load(mech_output)
-    else:
-        mech_fitted = MECHCalibration.fit(
-            _processed_fold(config), train_end=config["data"]["train_end"]
-        )
-        mech_output.parent.mkdir(parents=True, exist_ok=True)
-        mech_fitted.save(mech_output)
     if ec_output.is_file():
         ec_fitted = ECMoPEFeatureCalibration.load(ec_output)
     else:
         calibrate_ec_mope_features(
-            _processed_fold(config), ec_output, train_end=config["data"]["train_end"]
+            _processed_fold(config),
+            ec_output,
+            train_end=config["data"]["train_end"],
+            neighbor_k=int(config["ec_mope_pretraining"].get("hierarchical_neighbor_k", 3)),
         )
         ec_fitted = ECMoPEFeatureCalibration.load(ec_output)
-    if not _calibration_trees_compatible(ec_fitted.base.to_dict(), mech_fitted.to_dict()):
-        raise ValueError("MECH and EC-MoPE feature calibrations do not share the frozen training fit")
+    processed = _processed_fold(config)
+    data = FoldData(processed)
+    data_identity = data.identity
+    data.close()
+    expected_k = int(config["ec_mope_pretraining"].get("hierarchical_neighbor_k", 3))
+    expected_end = str(config["data"]["train_end"])
+    if (
+        ec_fitted.data_identity != data_identity
+        or ec_fitted.processed_manifest_sha256 != sha256(processed / "manifest.json")
+        or ec_fitted.preprocessing_state_sha256 != sha256(processed / "preprocessing_state.json")
+        or ec_fitted.fit_end != expected_end
+        or ec_fitted.neighbor_k != expected_k
+    ):
+        raise ValueError("EC-MoPE-H calibration does not match the frozen training data")
     return {
         "stage": "calibrate",
-        "mech_output": str(mech_output),
         "ec_mope_feature_output": str(ec_output),
-        "mech_calibration_fingerprint": mech_fitted.fingerprint(),
         "ec_mope_calibration_fingerprint": ec_fitted.fingerprint(),
-        "metadata": mech_fitted.metadata,
+        "data_identity": ec_fitted.data_identity,
+        "fit_window": [ec_fitted.fit_start, ec_fitted.fit_end],
+        "neighbor_k": ec_fitted.neighbor_k,
+        "training_days": ec_fitted.training_days,
+        "visible_patients": ec_fitted.visible_patients,
     }
 
 
@@ -342,7 +340,7 @@ def _bridge_fit_mdcev(config: Mapping[str, Any], smoke: bool) -> Any:
         "gamma_intercept_anchor": configured_anchor,
         "gamma_anchor_source": config["mech"]["gamma_intercept_source"],
         "selection_metric": config["mech"]["selection"]["metric"],
-        "selection_period": [config["data"]["validation_start"], config["data"]["validation_end"]],
+        "selection_period": config["mech"]["selection"].get("period"),
         "error_scale": "estimated_mle",
         "gumbel_scale_mode": fitted.gumbel_scale_mode,
         "gumbel_scale": float(fitted.gumbel_scale),
@@ -378,7 +376,7 @@ def _bridge_generate(config: Mapping[str, Any], smoke: bool) -> Any:
     )
     return {
         "stage": "generate",
-        "generator": "EC-MoPE",
+        "generator": "EC-MoPE-H",
         "output": str(generated),
         "n_train": n_train,
         "n_test": n_test,
@@ -413,10 +411,69 @@ def _run_bridge(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
     ]
     return {
         "stage": "performance",
-        "dgp": "EC-MoPE-MLE",
+        "dgp": "EC-MoPE-H",
         "output": str(output),
         "methods": ["SAA", *executed, "Oracle", "PerfectForesight"],
         "skipped_methods": list(skipped),
+    }
+
+
+def _run_ec_mope_h_main(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
+    """Run the shortest complete EC-MoPE-H-to-2019 primary path."""
+
+    calibration = _bridge_calibrate(config)
+    synthetic_root = Path(config["ec_mope_pretraining"]["synthetic_root"])
+    if synthetic_root.exists():
+        from dat_study.data import FoldData
+        from dat_study.synthetic_performance import _validate_fold
+
+        existing_synthetic = FoldData(synthetic_root)
+        try:
+            _validate_fold(config, existing_synthetic, args.smoke)
+        finally:
+            existing_synthetic.close()
+        generation = {"stage": "generate", "output": str(synthetic_root), "reused": True}
+    else:
+        generation = _bridge_generate(config, args.smoke)
+        generation["reused"] = False
+
+    diagnostics_path = synthetic_root / "ec_mope_h_marginal_diagnostics.json"
+    if not diagnostics_path.is_file():
+        from dat_study.ec_mope_h_diagnostics import write_ec_mope_h_diagnostics
+
+        write_ec_mope_h_diagnostics(
+            _processed_fold(config),
+            synthetic_root,
+            diagnostics_path,
+            train_end=config["data"]["train_end"],
+        )
+    diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+    hard_checks = diagnostics.get("acceptance_checks", {})
+    if not hard_checks.get("hierarchy_exact") or not hard_checks.get("training_only"):
+        raise ValueError("EC-MoPE-H failed hierarchy consistency or the frozen training boundary")
+
+    from dat_study.synthetic_performance import run_ec_mope_h_pretraining
+
+    pretraining = run_ec_mope_h_pretraining(config, smoke=args.smoke)
+    comparison = _real_study_function("run_real_group")(
+        config,
+        "comparison",
+        smoke=args.smoke,
+    )
+    return {
+        "complete": True,
+        "pipeline": "EC-MoPE-H-primary",
+        "calibration": calibration,
+        "generation": generation,
+        "marginal_diagnostics": str(diagnostics_path),
+        "marginal_acceptance_all_pass": bool(diagnostics.get("all_acceptance_checks_pass")),
+        "pretraining": str(pretraining),
+        "real_comparison": str(comparison),
+        "test_period": [
+            str(config["data"]["test_start"]),
+            str(config["data"]["test_end"]),
+        ],
+        "validation_used": False,
     }
 
 
@@ -430,15 +487,11 @@ def dispatch(config: Mapping[str, Any], args: argparse.Namespace) -> Any:
     if args.command == "real":
         if args.group == "dat-full":
             return _real_study_function("run_dat_full_ablation")(config, smoke=args.smoke)
-        if args.group == "iid-mdcev-saa":
-            return _real_study_function("run_iid_baselines")(config, smoke=args.smoke)
-        if args.group == "iid-nb":
-            return _real_study_function("run_iid_nb")(config, smoke=args.smoke)
-        if args.group == "iid-seven":
-            return importlib.import_module("dat_study.iid_seven").run_iid_seven(config, smoke=args.smoke)
         if args.group == "ec-mope":
             return importlib.import_module("dat_study.ec_mope").fit_ec_mope(config, smoke=args.smoke)
         return _real_study_function("run_real_group")(config, args.group, smoke=args.smoke)
+    if args.command == "ec-mope-h":
+        return _run_ec_mope_h_main(config, args)
     if args.command == "summarize":
         return _real_study_function("summarize_real_study")(config, run=args.run)
     raise ValueError(f"Unknown command: {args.command}")
@@ -466,10 +519,16 @@ def _parser() -> argparse.ArgumentParser:
     real = commands.add_parser("real", help="Run real-data fits and held-out P1/P2/P3 experiments")
     real.add_argument(
         "--group",
-        choices=(*REAL_GROUPS, "all", "dat-full", "iid-mdcev-saa", "iid-nb", "iid-seven", "ec-mope"),
+        choices=(*REAL_GROUPS, "all", "dat-full", "ec-mope"),
         required=True,
     )
     real.add_argument("--smoke", action="store_true")
+
+    primary = commands.add_parser(
+        "ec-mope-h",
+        help="Run only the primary EC-MoPE-H generation, neural pretraining, and 2019 P1 path",
+    )
+    primary.add_argument("--smoke", action="store_true")
 
     summarize = commands.add_parser("summarize", help="Summarize one real-data run")
     summarize.add_argument("--run", required=True, help="Run identifier or path understood by the real orchestrator")

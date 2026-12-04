@@ -12,7 +12,8 @@ from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
-from scipy.stats import nbinom, norm, rankdata
+from scipy.stats import nbinom
+from sklearn.neighbors import NearestNeighbors
 import torch
 
 from axid_synthetic.mech_calibration import (
@@ -20,8 +21,6 @@ from axid_synthetic.mech_calibration import (
     DAY_OPERATIONAL_FEATURES,
     HISTORY_FEATURES,
     PATIENT_FEATURES,
-    MECHCalibration,
-    calendar_draw,
     visible_summaries,
 )
 
@@ -32,10 +31,13 @@ from .real_study import _path
 from .registry import backend as model_backend
 
 
-SCHEMA_VERSION = "synthetic_ec_mope_v1"
+SCHEMA_VERSION = "synthetic_ec_mope_h_v1"
 COMPACT_FORMAT = "mech_dgp_csr_v1"
 DEMAND_UNIT = 0.5
-VARIANT_COLUMNS = {"EC-MoPE-MLE": "D_mle", "EC-MoPE-EW": "D_ew"}
+PRIMARY_VARIANT = "EC-MoPE-H"
+WEIGHT_VARIANT = "EC-MoPE-MLE"
+VARIANT_COLUMNS = {PRIMARY_VARIANT: "D_mle"}
+DEFAULT_NEIGHBOR_K = 3
 COMPONENT_LABELS = (
     "L-PTO",
     "NN-PTO/20261130",
@@ -56,132 +58,98 @@ def _fingerprint(value: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _safe_covariance(residual: np.ndarray) -> np.ndarray:
-    empirical = np.cov(np.asarray(residual, float), rowvar=False, ddof=1)
-    covariance = 0.95 * empirical + 0.05 * np.diag(np.diag(empirical))
-    covariance = 0.5 * (covariance + covariance.T)
-    minimum = float(np.linalg.eigvalsh(covariance).min())
-    if minimum <= 1e-8:
-        covariance += np.eye(covariance.shape[0]) * (1e-8 - minimum + 1e-10)
-    return covariance
-
-
-@dataclass(frozen=True)
-class ContextCopula:
-    """Calendar-conditional empirical copula for eight histories and inventory."""
-
-    coefficient: np.ndarray
-    covariance: np.ndarray
-    empirical_sorted: tuple[np.ndarray, ...]
-    fit_start: str
-    fit_end: str
-
-    @classmethod
-    def fit(cls, processed: str | Path, train_end: str | pd.Timestamp) -> "ContextCopula":
-        daily = pd.read_csv(Path(processed) / "daily_features.csv", parse_dates=["decision_day"])
-        cutoff = pd.Timestamp(train_end).normalize()
-        selected = daily.loc[
-            daily["split"].eq("train")
-            & daily["supervised_eligible"].astype(bool)
-            & daily["decision_day"].le(cutoff)
-        ].copy()
-        columns = [*HISTORY_FEATURES, "It"]
-        calendar = selected[CALENDAR_FEATURES].to_numpy(float)
-        values = selected[columns].to_numpy(float)
-        if len(selected) < 2 or not np.isfinite(calendar).all() or not np.isfinite(values).all():
-            raise ValueError("EC-MoPE context copula requires finite training-only daily rows")
-        scores = np.empty_like(values)
-        margins: list[np.ndarray] = []
-        for index in range(values.shape[1]):
-            margins.append(np.sort(values[:, index]))
-            ranks = rankdata(values[:, index], method="average")
-            scores[:, index] = norm.ppf((ranks - 0.5) / len(ranks))
-        design = np.column_stack([np.ones(len(calendar)), calendar])
-        coefficient = np.linalg.lstsq(design, scores, rcond=None)[0]
-        return cls(
-            coefficient=coefficient,
-            covariance=_safe_covariance(scores - design @ coefficient),
-            empirical_sorted=tuple(margins),
-            fit_start=selected["decision_day"].min().date().isoformat(),
-            fit_end=selected["decision_day"].max().date().isoformat(),
-        )
-
-    def sample(self, rng: np.random.Generator, calendar: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        calendar = np.atleast_2d(np.asarray(calendar, float))
-        design = np.column_stack([np.ones(len(calendar)), calendar])
-        latent = design @ self.coefficient + rng.multivariate_normal(
-            np.zeros(len(HISTORY_FEATURES) + 1), self.covariance, size=len(calendar)
-        )
-        probabilities = np.clip(norm.cdf(latent), 1e-8, 1.0 - 1e-8)
-        values = np.column_stack(
-            [
-                np.quantile(margin, probabilities[:, index], method="linear")
-                for index, margin in enumerate(self.empirical_sorted)
-            ]
-        )
-        history = np.maximum(values[:, :-1], 0.0)
-        history[:, [0, 3, 4]] = np.round(history[:, [0, 3, 4]] * 2.0) / 2.0
-        history[:, [1, 5]] = np.round(history[:, [1, 5]] * 14.0) / 14.0
-        history[:, 6] = np.round(history[:, 6])
-        history[:, 7] = np.round(history[:, 7] * 7.0) / 7.0
-        inventory = np.round(np.maximum(values[:, -1], 0.0) * 2.0) / 2.0
-        return history, inventory
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "feature_order": [*HISTORY_FEATURES, "It"],
-            "calendar_conditioning": list(CALENDAR_FEATURES),
-            "shrinkage": {"empirical": 0.95, "diagonal": 0.05},
-            "coefficient": self.coefficient.tolist(),
-            "covariance": self.covariance.tolist(),
-            "empirical_sorted": [values.tolist() for values in self.empirical_sorted],
-            "fit_start": self.fit_start,
-            "fit_end": self.fit_end,
-        }
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> "ContextCopula":
-        if value.get("feature_order") != [*HISTORY_FEATURES, "It"]:
-            raise ValueError("EC-MoPE context feature order is incompatible")
-        return cls(
-            coefficient=np.asarray(value["coefficient"], float),
-            covariance=np.asarray(value["covariance"], float),
-            empirical_sorted=tuple(np.asarray(values, float) for values in value["empirical_sorted"]),
-            fit_start=str(value["fit_start"]),
-            fit_end=str(value["fit_end"]),
-        )
-
-    def fingerprint(self) -> str:
-        return _fingerprint(self.to_dict())
-
-
 @dataclass(frozen=True)
 class ECMoPEFeatureCalibration:
-    """Training-only aggregate calibration shared by both EC-MoPE variants."""
+    """Training-only specification for the hierarchical empirical marginal.
 
-    base: MECHCalibration
-    context: ContextCopula
+    Row-level clinical data are deliberately not serialized.  Generation
+    reloads the immutable processed fold and verifies its manifest before
+    constructing the empirical atoms in memory.
+    """
+
+    fit_start: str
+    fit_end: str
+    neighbor_k: int
+    training_days: int
+    visible_patients: int
+    processed_manifest_sha256: str
+    preprocessing_state_sha256: str
+    data_identity: str
 
     @classmethod
-    def fit(cls, processed: str | Path, train_end: str | pd.Timestamp) -> "ECMoPEFeatureCalibration":
-        base = MECHCalibration.fit(processed, train_end=train_end)
-        context = ContextCopula.fit(processed, train_end=train_end)
-        if context.fit_start != base.metadata["train_start"] or context.fit_end != base.metadata["train_end"]:
-            raise ValueError("EC-MoPE feature calibration windows disagree")
-        return cls(base, context)
+    def fit(
+        cls,
+        processed: str | Path,
+        train_end: str | pd.Timestamp,
+        *,
+        neighbor_k: int = DEFAULT_NEIGHBOR_K,
+    ) -> "ECMoPEFeatureCalibration":
+        processed = Path(processed).resolve()
+        data = FoldData(processed)
+        cutoff = pd.Timestamp(train_end).normalize()
+        selected = data.daily_split("train").loc[lambda x: x["decision_day"].le(cutoff)].copy()
+        patients, _labels, _offsets, _days = data.patient_arrays("train")
+        if selected.empty or len(selected) != len(data.daily_split("train")):
+            raise ValueError("EC-MoPE-H calibration must consume the complete frozen training split")
+        if int(neighbor_k) < 2 or int(neighbor_k) > len(selected):
+            raise ValueError("EC-MoPE-H neighbor_k must lie between 2 and the training-day count")
+        if not np.isfinite(selected[[*CALENDAR_FEATURES, *HISTORY_FEATURES, "It"]].to_numpy(float)).all():
+            raise ValueError("EC-MoPE-H requires finite training-only daily contexts")
+        if patients.ndim != 2 or patients.shape[1] != len(PATIENT_FEATURES) or not np.isfinite(patients).all():
+            raise ValueError("EC-MoPE-H requires finite complete 17-dimensional visible-patient tokens")
+        return cls(
+            fit_start=selected["decision_day"].min().date().isoformat(),
+            fit_end=selected["decision_day"].max().date().isoformat(),
+            neighbor_k=int(neighbor_k),
+            training_days=int(len(selected)),
+            visible_patients=int(len(patients)),
+            processed_manifest_sha256=sha256(processed / "manifest.json"),
+            preprocessing_state_sha256=sha256(processed / "preprocessing_state.json"),
+            data_identity=str(data.identity),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "protocol_version": "ec_mope_feature_calibration_v1",
-            "base": self.base.to_dict(),
-            "context": self.context.to_dict(),
+            "protocol_version": "ec_mope_h_feature_calibration_v1",
+            "marginal": "hierarchical_empirical_recombination",
+            "anchor_fields": [*CALENDAR_FEATURES, *HISTORY_FEATURES, "It"],
+            "neighbor_fields": [*CALENDAR_FEATURES, *HISTORY_FEATURES, "It"],
+            "patient_token_fields": list(PATIENT_FEATURES),
+            "patient_strata": {"field": "delta", "levels": [1, 2, 3]},
+            "count_rule": "joint_delta_counts_from_local_donor",
+            "patient_sampling_rule": "complete_donor_day_delta_blocks_without_replacement",
+            "summary_rule": "deterministically_recomputed_from_generated_set",
+            "raw_rows_serialized": False,
+            "fit_start": self.fit_start,
+            "fit_end": self.fit_end,
+            "neighbor_k": self.neighbor_k,
+            "training_days": self.training_days,
+            "visible_patients": self.visible_patients,
+            "processed_manifest_sha256": self.processed_manifest_sha256,
+            "preprocessing_state_sha256": self.preprocessing_state_sha256,
+            "data_identity": self.data_identity,
         }
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "ECMoPEFeatureCalibration":
-        if value.get("protocol_version") != "ec_mope_feature_calibration_v1":
-            raise ValueError("Not an EC-MoPE feature calibration artifact")
-        return cls(MECHCalibration.from_dict(value["base"]), ContextCopula.from_dict(value["context"]))
+        if value.get("protocol_version") != "ec_mope_h_feature_calibration_v1":
+            raise ValueError("Not an EC-MoPE-H feature calibration artifact")
+        if value.get("anchor_fields") != [*CALENDAR_FEATURES, *HISTORY_FEATURES, "It"]:
+            raise ValueError("EC-MoPE-H daily anchor contract is incompatible")
+        if value.get("patient_token_fields") != list(PATIENT_FEATURES):
+            raise ValueError("EC-MoPE-H patient-token contract is incompatible")
+        if value.get("patient_sampling_rule") != "complete_donor_day_delta_blocks_without_replacement":
+            raise ValueError("EC-MoPE-H patient-block sampling rule is incompatible")
+        return cls(
+            fit_start=str(value["fit_start"]),
+            fit_end=str(value["fit_end"]),
+            neighbor_k=int(value["neighbor_k"]),
+            training_days=int(value["training_days"]),
+            visible_patients=int(value["visible_patients"]),
+            processed_manifest_sha256=str(value["processed_manifest_sha256"]),
+            preprocessing_state_sha256=str(value["preprocessing_state_sha256"]),
+            data_identity=str(value["data_identity"]),
+        )
 
     def fingerprint(self) -> str:
         return _fingerprint(self.to_dict())
@@ -195,14 +163,20 @@ class ECMoPEFeatureCalibration:
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
-def calibrate_ec_mope_features(processed: str | Path, output: str | Path, train_end) -> Path:
+def calibrate_ec_mope_features(
+    processed: str | Path,
+    output: str | Path,
+    train_end,
+    *,
+    neighbor_k: int = DEFAULT_NEIGHBOR_K,
+) -> Path:
     """Fit and atomically save the training-only EC-MoPE feature calibration."""
 
     output = Path(output)
     if output.exists():
         raise FileExistsError(f"EC-MoPE feature calibration already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    return ECMoPEFeatureCalibration.fit(processed, train_end).save(output)
+    return ECMoPEFeatureCalibration.fit(processed, train_end, neighbor_k=neighbor_k).save(output)
 
 
 def component_weights(outer_weights) -> np.ndarray:
@@ -426,10 +400,9 @@ def _load_weights(config: Mapping[str, Any], data: FoldData, path: str | Path | 
     if not math.isclose(float(payload.get("demand_unit", float("nan"))), DEMAND_UNIT, abs_tol=1e-12):
         raise ValueError("EC-MoPE weights use an incompatible demand grid")
     variants = payload.get("variants", {})
-    if set(variants) != set(VARIANT_COLUMNS):
-        raise ValueError("EC-MoPE weights omit the MLE or equal-weight variant")
-    for variant in VARIANT_COLUMNS:
-        component_weights(variants[variant]["weights"])
+    if WEIGHT_VARIANT not in variants:
+        raise ValueError("EC-MoPE weights omit the fitted MLE variant")
+    component_weights(variants[WEIGHT_VARIANT]["weights"])
     return payload, weights_path
 
 
@@ -464,25 +437,144 @@ def _validate_weights_provenance(payload: Mapping[str, Any], ensemble: ExpertEns
             raise ValueError(f"EC-MoPE weights use an incompatible {family} aggregation")
 
 
+@dataclass(frozen=True)
+class HierarchicalEmpiricalMarginal:
+    """In-memory empirical atoms for EC-MoPE-H feature generation."""
+
+    calendar: np.ndarray
+    history: np.ndarray
+    inventory: np.ndarray
+    patients: np.ndarray
+    delta_counts: np.ndarray
+    day_delta_indices: tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...]
+    neighbors: np.ndarray
+
+    @classmethod
+    def from_fold(
+        cls,
+        data: FoldData,
+        calibration: ECMoPEFeatureCalibration,
+    ) -> "HierarchicalEmpiricalMarginal":
+        daily = data.daily_split("train").sort_values("decision_day").reset_index(drop=True)
+        if (
+            len(daily) != calibration.training_days
+            or daily["decision_day"].min().date().isoformat() != calibration.fit_start
+            or daily["decision_day"].max().date().isoformat() != calibration.fit_end
+        ):
+            raise ValueError("EC-MoPE-H empirical atoms do not match the calibrated training window")
+        patients, _labels, offsets, patient_days = data.patient_arrays("train")
+        if not np.array_equal(
+            pd.to_datetime(patient_days).to_numpy(dtype="datetime64[ns]"),
+            daily["decision_day"].to_numpy(dtype="datetime64[ns]"),
+        ):
+            raise ValueError("EC-MoPE-H patient CSR rows do not align with the training days")
+        patients = np.asarray(patients, dtype=np.float64)
+        offsets = np.asarray(offsets, dtype=np.int64)
+        if len(patients) != calibration.visible_patients or offsets.shape != (len(daily) + 1,):
+            raise ValueError("EC-MoPE-H visible-patient atoms do not match the calibration")
+        delta_position = list(PATIENT_FEATURES).index("delta")
+        rounded_delta = np.rint(patients[:, delta_position]).astype(np.int8)
+        if not np.all(np.isin(rounded_delta, [1, 2, 3])) or not np.allclose(
+            patients[:, delta_position], rounded_delta
+        ):
+            raise ValueError("EC-MoPE-H accepts only decision-visible delta=1,2,3 patient tokens")
+
+        delta_counts = np.zeros((len(daily), 3), dtype=np.int32)
+        day_delta_indices: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for day_index in range(len(daily)):
+            left, right = int(offsets[day_index]), int(offsets[day_index + 1])
+            local = rounded_delta[left:right]
+            pools = tuple(
+                left + np.flatnonzero(local == delta).astype(np.int64)
+                for delta in (1, 2, 3)
+            )
+            delta_counts[day_index] = [len(pool) for pool in pools]
+            day_delta_indices.append(pools)
+        observed_counts = np.diff(offsets)
+        if not np.array_equal(delta_counts.sum(axis=1), observed_counts):
+            raise RuntimeError("EC-MoPE-H delta strata do not reconstruct each visible patient set")
+
+        calendar = daily[CALENDAR_FEATURES].to_numpy(np.float64)
+        history = daily[HISTORY_FEATURES].to_numpy(np.float64)
+        inventory = daily["It"].to_numpy(np.float64)
+        day_positions = {name: index for index, name in enumerate(data.day_cols)}
+        context_columns = [*CALENDAR_FEATURES, *HISTORY_FEATURES]
+        try:
+            context_mean = np.asarray([data.day_scaler.mean[day_positions[name]] for name in context_columns])
+            context_scale = np.asarray([data.day_scaler.scale[day_positions[name]] for name in context_columns])
+        except KeyError as error:
+            raise ValueError("EC-MoPE-H training scaler omits a daily anchor field") from error
+        context = np.column_stack([calendar, history])
+        standardized = np.column_stack(
+            [
+                (context - context_mean) / context_scale,
+                (inventory - data.inventory_scaler.mean[0]) / data.inventory_scaler.scale[0],
+            ]
+        )
+        if not np.isfinite(standardized).all():
+            raise ValueError("EC-MoPE-H standardized neighbor context is nonfinite")
+        nearest = NearestNeighbors(n_neighbors=calibration.neighbor_k, metric="euclidean")
+        nearest.fit(standardized)
+        neighbors = nearest.kneighbors(standardized, return_distance=False).astype(np.int32)
+        if neighbors.shape != (len(daily), calibration.neighbor_k):
+            raise RuntimeError("EC-MoPE-H neighbor construction failed")
+        return cls(
+            calendar=calendar,
+            history=history,
+            inventory=inventory,
+            patients=patients,
+            delta_counts=delta_counts,
+            day_delta_indices=tuple(day_delta_indices),
+            neighbors=neighbors,
+        )
+
+    @property
+    def patient_count_upper(self) -> int:
+        return int(self.delta_counts.sum(axis=1).max(initial=0))
+
+    def sample(
+        self,
+        rng: np.random.Generator,
+        size: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Draw anchors, local case-mix donors, and complete patient tokens."""
+
+        size = int(size)
+        if size <= 0:
+            raise ValueError("EC-MoPE-H chunk size must be positive")
+        anchors = rng.integers(0, len(self.calendar), size=size)
+        neighbor_position = rng.integers(0, self.neighbors.shape[1], size=size)
+        donors = self.neighbors[anchors, neighbor_position]
+        selected_counts = self.delta_counts[donors]
+        counts = selected_counts.sum(axis=1, dtype=np.int64)
+        offsets = np.r_[0, np.cumsum(counts, dtype=np.int64)]
+        generated = np.empty((int(offsets[-1]), len(PATIENT_FEATURES)), dtype=np.float64)
+        write_position = 0
+        for row, donor in enumerate(donors):
+            for delta_index in range(3):
+                count = int(selected_counts[row, delta_index])
+                if not count:
+                    continue
+                pool = self.day_delta_indices[int(donor)][delta_index]
+                if len(pool) != count:
+                    raise RuntimeError("EC-MoPE-H donor stratum and joint count are inconsistent")
+                generated[write_position : write_position + count] = self.patients[pool]
+                write_position += count
+        if write_position != len(generated):
+            raise RuntimeError("EC-MoPE-H patient-token write count is inconsistent")
+        summaries = np.vstack(
+            [visible_summaries(generated[offsets[index] : offsets[index + 1]]) for index in range(size)]
+        )
+        operational = np.column_stack([self.calendar[anchors], summaries, self.history[anchors]])
+        return generated, offsets, operational, self.inventory[anchors].copy()
+
+
 def _feature_chunk(
-    calibration: ECMoPEFeatureCalibration,
+    marginal: HierarchicalEmpiricalMarginal,
     rng: np.random.Generator,
     size: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    base = calibration.base
-    calendar, _, _ = calendar_draw(rng, int(size))
-    history, inventory = calibration.context.sample(rng, calendar)
-    design = base.counts.design(calendar, history)
-    counts = np.clip(base.counts.existing.sample(rng, design), 0, base.counts.existing_upper).astype(np.int64)
-    delta_counts = np.vstack([rng.multinomial(int(count), base.counts.delta_probability) for count in counts])
-    offsets = np.r_[0, np.cumsum(counts)]
-    deltas = np.concatenate([np.repeat(np.arange(1, 4), row) for row in delta_counts]).astype(float)
-    patients = base.patients.sample(rng, int(offsets[-1]), deltas)
-    summaries = np.vstack(
-        [visible_summaries(patients[offsets[index] : offsets[index + 1]]) for index in range(len(counts))]
-    )
-    operational = np.column_stack([calendar, summaries, history])
-    return patients, offsets, operational, inventory
+    return marginal.sample(rng, int(size))
 
 
 def _write_npy_from_raw(raw_path: Path, output: Path, shape: tuple[int, ...]) -> None:
@@ -513,7 +605,7 @@ def generate_ec_mope_compact(
     feature_calibration_path: str | Path | None = None,
     output_upper_bound: float = 70.0,
 ) -> Path:
-    """Generate one shared compact fold with MLE and equal-weight demand columns."""
+    """Generate the EC-MoPE-H compact pretraining fold."""
 
     output = Path(output).resolve()
     if output.exists():
@@ -531,8 +623,18 @@ def generate_ec_mope_compact(
         else section["feature_calibration_artifact"]
     )
     calibration = ECMoPEFeatureCalibration.load(calibration_path)
-    if calibration.context.fit_end != str(config["data"]["train_end"]):
-        raise ValueError("EC-MoPE feature calibration does not use the frozen training endpoint")
+    if calibration.fit_end != str(config["data"]["train_end"]):
+        raise ValueError("EC-MoPE-H feature calibration does not use the frozen training endpoint")
+    if (
+        calibration.data_identity != data.identity
+        or calibration.processed_manifest_sha256 != sha256(processed / "manifest.json")
+        or calibration.preprocessing_state_sha256 != sha256(processed / "preprocessing_state.json")
+    ):
+        raise ValueError("EC-MoPE-H feature calibration does not match the immutable processed fold")
+    expected_k = int(section.get("hierarchical_neighbor_k", calibration.neighbor_k))
+    if calibration.neighbor_k != expected_k:
+        raise ValueError("EC-MoPE-H neighbor count differs from the frozen configuration")
+    marginal = HierarchicalEmpiricalMarginal.from_fold(data, calibration)
     weights, resolved_weights_path = _load_weights(config, data, weights_path)
     ensemble = ExpertEnsemble(config, data, device=device)
     _validate_weights_provenance(weights, ensemble)
@@ -547,10 +649,7 @@ def generate_ec_mope_compact(
     inventory = np.empty(total_days, dtype=np.float32)
     counts = np.empty(total_days, dtype=np.int32)
     demand = {column: np.empty(total_days, dtype=np.float32) for column in VARIANT_COLUMNS.values()}
-    oracle = {
-        "oracle_q_mle": np.full(total_days, np.nan, dtype=np.float32),
-        "oracle_q_ew": np.full(total_days, np.nan, dtype=np.float32),
-    }
+    oracle = {"oracle_q_mle": np.full(total_days, np.nan, dtype=np.float32)}
     family_counts = {
         split_name: {variant: np.zeros(3, dtype=np.int64) for variant in VARIANT_COLUMNS}
         for split_name in ("train", "diagnostic")
@@ -567,9 +666,7 @@ def generate_ec_mope_compact(
             label_rng = np.random.default_rng(label_seed)
             for split_start in range(0, days, int(chunk_days)):
                 size = min(int(chunk_days), days - split_start)
-                patients, local_offsets, day_operational, day_inventory = _feature_chunk(
-                    calibration, feature_rng, size
-                )
+                patients, local_offsets, day_operational, day_inventory = _feature_chunk(marginal, feature_rng, size)
                 standardized_patients = (
                     (patients - data.order_scaler.mean) / data.order_scaler.scale
                 ).astype(np.float32)
@@ -586,23 +683,19 @@ def generate_ec_mope_compact(
                 seed_uniform = label_rng.random(size)
                 count_uniform = label_rng.random(size)
                 stop = position + size
-                for variant, column in VARIANT_COLUMNS.items():
-                    values, families, _components = sample_predictive_mixture(
-                        means,
-                        dispersions,
-                        weights["variants"][variant]["weights"],
-                        family_uniform,
-                        seed_uniform,
-                        count_uniform,
-                    )
-                    demand[column][position:stop] = values.astype(np.float32)
-                    family_counts[split_name][variant] += np.bincount(families, minlength=3)
+                values, families, _components = sample_predictive_mixture(
+                    means,
+                    dispersions,
+                    weights["variants"][WEIGHT_VARIANT]["weights"],
+                    family_uniform,
+                    seed_uniform,
+                    count_uniform,
+                )
+                demand["D_mle"][position:stop] = values.astype(np.float32)
+                family_counts[split_name][PRIMARY_VARIANT] += np.bincount(families, minlength=3)
                 if split_name == "diagnostic":
                     oracle["oracle_q_mle"][position:stop] = mixture_quantile(
-                        means, dispersions, weights["variants"]["EC-MoPE-MLE"]["weights"]
-                    ).astype(np.float32)
-                    oracle["oracle_q_ew"][position:stop] = mixture_quantile(
-                        means, dispersions, weights["variants"]["EC-MoPE-EW"]["weights"]
+                        means, dispersions, weights["variants"][WEIGHT_VARIANT]["weights"]
                     ).astype(np.float32)
                 patients.astype(np.float32).tofile(patient_stream)
                 chunk_counts = np.diff(local_offsets).astype(np.int32)
@@ -625,7 +718,6 @@ def generate_ec_mope_compact(
         "decision_day": np.arange(total_days, dtype=np.int64),
         "D": demand["D_mle"],
         "D_mle": demand["D_mle"],
-        "D_ew": demand["D_ew"],
         **oracle,
         "It": inventory,
         "n_orders": counts,
@@ -638,7 +730,6 @@ def generate_ec_mope_compact(
         daily_arrays[name] = operational[:, index]
     np.savez_compressed(folder / "daily.npz", **daily_arrays)
 
-    base = calibration.base
     preprocessing = {
         "feature_fit_start": data.state["feature_fit_start"],
         "feature_fit_end": data.state["feature_fit_end"],
@@ -665,8 +756,8 @@ def generate_ec_mope_compact(
     }
     schema = {
         "schema_version": SCHEMA_VERSION,
-        "generator_version": 1,
-        "generator_name": "EC-MoPE",
+        "generator_version": 2,
+        "generator_name": "EC-MoPE-H",
         "compact_format": COMPACT_FORMAT,
         "compact_files": {
             "daily": "daily.npz",
@@ -685,13 +776,11 @@ def generate_ec_mope_compact(
         "excluded_from_model_inputs": [
             "D",
             "D_mle",
-            "D_ew",
             "oracle_q_mle",
-            "oracle_q_ew",
             "real_demand",
             "tag",
         ],
-        "information_boundary": "Patient tokens contain A-minus only; EC-MoPE predicts total day demand.",
+        "information_boundary": "Patient tokens contain A-minus only; EC-MoPE-H predicts total day demand.",
     }
     split_manifest = {
         "train_start": "0",
@@ -707,25 +796,36 @@ def generate_ec_mope_compact(
     save_json(folder / "preprocessing_state.json", preprocessing)
     save_json(folder / "split_manifest.json", split_manifest)
     generation = {
-        "name": "Empirically Calibrated Mixture of Predictive Experts",
-        "short_name": "EC-MoPE",
-        "protocol_version": "ec_mope_dgp_v1",
+        "name": "Empirically Calibrated Hierarchical Mixture of Predictive Experts",
+        "short_name": "EC-MoPE-H",
+        "protocol_version": "ec_mope_h_dgp_v1",
         "n_train": int(n_train),
         "n_test": int(n_test),
         "feature_seed": int(train_seed),
         "diagnostic_seed": int(test_seed),
         "patient_dimension": len(PATIENT_FEATURES),
         "day_dimension": len(DAY_OPERATIONAL_FEATURES) + 1,
-        "patient_count_upper": int(base.counts.existing_upper),
+        "patient_count_upper": int(marginal.patient_count_upper),
         "demand_unit": DEMAND_UNIT,
+        "default_variant": PRIMARY_VARIANT,
         "default_target": "D_mle",
         "target_columns": list(VARIANT_COLUMNS.values()),
         "variants": list(VARIANT_COLUMNS),
-        "common_random_numbers": True,
+        "weight_source_variant": WEIGHT_VARIANT,
+        "marginal": {
+            "family": "hierarchical_empirical",
+            "anchor": "joint_calendar_history_inventory_training_day",
+            "neighbor_k": int(calibration.neighbor_k),
+            "donor": "uniform_local_neighbor",
+            "counts": "joint_delta_1_2_3_donor_counts",
+            "patient_tokens": "complete_17d_donor_day_delta_blocks_without_replacement",
+            "summaries": "recomputed_from_generated_patient_set",
+        },
+        "common_random_numbers": False,
         "chunk_days": int(chunk_days),
         "expert_batch_size": int(expert_batch),
         "expert_device": str(ensemble.device),
-        "weights": {variant: weights["variants"][variant]["weights"] for variant in VARIANT_COLUMNS},
+        "weights": {PRIMARY_VARIANT: weights["variants"][WEIGHT_VARIANT]["weights"]},
         "family_sampling_counts": {
             split_name: {
                 variant: values.astype(int).tolist() for variant, values in variants.items()
@@ -735,6 +835,12 @@ def generate_ec_mope_compact(
         "component_labels": list(COMPONENT_LABELS),
         "feature_calibration_fingerprint": calibration.fingerprint(),
         "feature_calibration_sha256": sha256(calibration_path),
+        "feature_fit_start": calibration.fit_start,
+        "feature_fit_end": calibration.fit_end,
+        "training_days_used_by_marginal": int(calibration.training_days),
+        "training_visible_patients_used_by_marginal": int(calibration.visible_patients),
+        "training_only_processed_manifest_sha256": calibration.processed_manifest_sha256,
+        "training_only_preprocessing_state_sha256": calibration.preprocessing_state_sha256,
         "weights_artifact_sha256": sha256(resolved_weights_path),
         "expert_manifest_sha256": ensemble.manifest_sha256,
         "expert_artifacts": ensemble.artifacts,
@@ -756,12 +862,15 @@ def generate_ec_mope_compact(
 __all__ = [
     "COMPACT_FORMAT",
     "COMPONENT_LABELS",
-    "ContextCopula",
+    "DEFAULT_NEIGHBOR_K",
     "DEMAND_UNIT",
     "ECMoPEFeatureCalibration",
     "ExpertEnsemble",
+    "HierarchicalEmpiricalMarginal",
+    "PRIMARY_VARIANT",
     "SCHEMA_VERSION",
     "VARIANT_COLUMNS",
+    "WEIGHT_VARIANT",
     "calibrate_ec_mope_features",
     "component_weights",
     "generate_ec_mope_compact",

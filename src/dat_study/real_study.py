@@ -1,7 +1,7 @@
-"""Three-period P1/P2/P3 real-study orchestration.
+"""Fixed-final P1/P2/P3 real-study orchestration.
 
-Models are fitted on 2013--2018, selected on 2019 validation data, and
-evaluated once on the untouched 2020 test period.
+Models are fitted on 2013--2018 with pre-specified optimization budgets and
+evaluated on 2019.  The test labels never select checkpoints or hyperparameters.
 """
 
 from __future__ import annotations
@@ -17,15 +17,19 @@ import pandas as pd
 import torch
 
 from .config import load_config
-from .data import FoldData
+from .data import FoldData, TestWindowView
 from .evaluation import evaluate, higher_quantile, holm_adjust, paired_moving_block_bootstrap
 from .io import save_json, sha256
 from .training import fit_predict
 
 
 ROOT = Path(__file__).resolve().parents[2]
-GROUP_NAMES = {"comparison": "P1-comparison", "ablation": "P2-ablation", "information": "P3-information"}
-DAT_FULL_GROUP = "P2-dat-full"
+GROUP_NAMES = {
+    "comparison": "P1-comparison-ec-mope-h-2019test",
+    "ablation": "P2-ablation-2019test",
+    "information": "P3-information-2019test",
+}
+DAT_FULL_GROUP = "P2-dat-full-2019test"
 BASELINE_CONFIGS = {
     "SAA": "SAA/SAA/configs/main.yaml",
     "wSAA": "SAA/wSAA/configs/main.yaml",
@@ -62,7 +66,7 @@ def _path(value):
 
 
 def _is_smoke_runtime(config):
-    return _path(config["output"]["root"]).name.lower() == "smoke"
+    return _path(config["output"]["root"]).name.lower() in {"smoke", "smoke-h"}
 
 
 def _single_tau_target(config):
@@ -132,10 +136,7 @@ def _mdcev_provenance(config):
         "gamma_intercept_anchor": anchor,
         "gamma_anchor_source": config["mech"]["gamma_intercept_source"],
         "selection_metric": selection["metric"],
-        "selection_period": [
-            str(config["data"]["validation_start"]),
-            str(config["data"]["validation_end"]),
-        ],
+        "selection_period": selection.get("period"),
         "error_scale": "estimated_mle",
         "gumbel_scale_mode": fitted.gumbel_scale_mode,
         "gumbel_scale": scale,
@@ -149,24 +150,24 @@ def _mdcev_provenance(config):
 
 
 def _validate_real_fold(config, data):
+    """Validate the immutable source fold used by the semantic 2019 test view."""
+
     expected, split = config["data"], data.split
     checks = {
         "train_start": expected["train_start"],
         "train_end": expected["train_end"],
-        "validation_start": expected["validation_start"],
-        "validation_end": expected["validation_end"],
-        "test_start": expected["test_start"],
-        "test_end": expected["test_end"],
+        f"{expected['source_test_role']}_start": expected["test_start"],
+        f"{expected['source_test_role']}_end": expected["test_end"],
     }
     for key, value in checks.items():
         if str(split.get(key)) != str(value):
             raise ValueError(f"Frozen real-data boundary mismatch for {key}")
-    if set(split.get("evaluation_roles", [])) != {"validation", "test"}:
-        raise ValueError("The real-data fold must expose independent 2019 validation and 2020 test periods")
+    if expected["source_test_role"] not in set(split.get("evaluation_roles", [])):
+        raise ValueError("The immutable real-data fold does not contain the configured 2019 source rows")
     if int(split.get("boundary_separation_days", -1)) != 3:
-        raise ValueError("The real-data fold must preserve both three-day request-overlap gaps")
-    if expected.get("training_protocol") != "train_2013_2018_validate_2019_test_2020":
-        raise ValueError("The real study requires the strict train/validation/test protocol")
+        raise ValueError("The real-data fold must preserve the three-day request-overlap gap")
+    if expected.get("training_protocol") != "train_2013_2018_test_2019_fixed_final":
+        raise ValueError("The real study requires the fixed-final train/test protocol")
     if len(data.order_num_cols) != int(expected["patient_dim"]):
         raise ValueError("Patient feature dimension differs from the frozen study")
     if len(data.day_cols) != int(expected["operational_day_dim"]):
@@ -187,6 +188,19 @@ def _validate_real_fold(config, data):
     expected_clinical = set(declared["all_patient_summaries"]) - set(declared["volume_pressure"])
     if set(groups["day_clinical"]) != expected_clinical:
         raise ValueError("The fold and frozen config disagree on the L2 increment")
+
+
+def _load_real_test_data(config):
+    """Load the immutable fold and expose 2019 as the sole test period."""
+
+    source = FoldData(_path(config["data"]["processed_root"]) / config["data"]["fold"])
+    _validate_real_fold(config, source)
+    return TestWindowView(
+        source,
+        config["data"]["source_test_role"],
+        config["data"]["test_start"],
+        config["data"]["test_end"],
+    )
 
 
 def _comparison_spec(label):
@@ -302,8 +316,7 @@ def _dat_config(config, data, seed, cell, *, pretraining=False):
 
 
 EC_MOPE_TARGETS = {
-    "EC-MoPE-MLE": ("D_mle", "oracle_q_mle"),
-    "EC-MoPE-EW": ("D_ew", "oracle_q_ew"),
+    "EC-MoPE-H": ("D_mle", "oracle_q_mle"),
 }
 
 
@@ -326,7 +339,7 @@ def _ec_mope_generation_provenance(config, synthetic=None):
     generation = json.loads(generation_path.read_text(encoding="utf-8"))
     smoke = _is_smoke_runtime(config)
     expected = {
-        "protocol_version": "ec_mope_dgp_v1",
+        "protocol_version": "ec_mope_h_dgp_v1",
         "n_train": 32 if smoke else int(spec["training_days"]),
         "n_test": 8 if smoke else int(spec["diagnostic_days"]),
         "feature_seed": int(spec["feature_seed"]),
@@ -334,8 +347,8 @@ def _ec_mope_generation_provenance(config, synthetic=None):
         "chunk_days": int(spec["chunk_days"]),
         "expert_batch_size": int(spec["expert_batch_size"]),
         "patient_count_upper": int(spec["patient_count_upper"]),
-        "common_random_numbers": True,
-        "variants": [spec["primary_variant"], spec["robustness_variant"]],
+        "common_random_numbers": bool(spec["common_random_numbers"]),
+        "variants": [spec["primary_variant"]],
         "weights_artifact_sha256": sha256(weights_path),
         "feature_calibration_sha256": sha256(calibration_path),
         "patient_dimension": int(config["data"]["patient_dim"]),
@@ -350,11 +363,12 @@ def _ec_mope_generation_provenance(config, synthetic=None):
     if mismatches:
         raise ValueError(f"EC-MoPE generation provenance mismatch: {sorted(set(mismatches))}")
     if synthetic is not None:
-        required = {"D", "D_mle", "D_ew", "oracle_q_mle", "oracle_q_ew"}
-        if synthetic.schema.get("schema_version") != "synthetic_ec_mope_v1" or not required <= set(
-            synthetic.daily.columns
+        required = {"D", "D_mle", "oracle_q_mle"}
+        if (
+            synthetic.schema.get("schema_version") != "synthetic_ec_mope_h_v1"
+            or not required <= set(synthetic.daily.columns)
         ):
-            raise ValueError("DAT pretraining requires the EC-MoPE dual-label compact fold")
+            raise ValueError("DAT pretraining requires the EC-MoPE-H compact fold")
     return {
         "synthetic_root": str(root),
         "synthetic_generation_sha256": sha256(generation_path),
@@ -362,7 +376,7 @@ def _ec_mope_generation_provenance(config, synthetic=None):
         "weights_artifact_sha256": sha256(weights_path),
         "feature_calibration_artifact": str(calibration_path),
         "feature_calibration_sha256": sha256(calibration_path),
-        "common_random_numbers": True,
+        "common_random_numbers": bool(spec["common_random_numbers"]),
     }
 
 
@@ -444,7 +458,7 @@ def _transfer_settings(config, cell, seed):
     if mode != "scratch":
         variant = cell.get("ablation", "full")
         primary = config["ec_mope_pretraining"]["primary_variant"]
-        if primary == "EC-MoPE-MLE" and variant == "full" and not _is_smoke_runtime(config):
+        if primary == "EC-MoPE-H" and variant == "full":
             from .baseline_transfer import dat_synthetic_checkpoint
 
             checkpoint = dat_synthetic_checkpoint(config, seed)
@@ -482,7 +496,7 @@ def _transfer_settings(config, cell, seed):
 
 
 def run_bridge_pretrain(config, smoke=False):
-    """Pretrain matched DAT structures on the EC-MoPE MLE and EW labels."""
+    """Pretrain configured DAT structures on EC-MoPE-H labels."""
     if bool(smoke) != _is_smoke_runtime(config):
         raise ValueError("Smoke pretraining must use the isolated smoke output namespace")
     spec = config["ec_mope_pretraining"]
@@ -572,29 +586,36 @@ def run_bridge_pretrain(config, smoke=False):
     }
 
 
+def _baseline_cell_config(cell, config, data, seed, smoke):
+    """Recreate the exact baseline configuration for fitting or artifact replay."""
+
+    method = cell["backend"]
+    selected = load_config(ROOT / BASELINE_CONFIGS[method])
+    if method in STOCHASTIC_BASELINES:
+        schedule = config["dat"]["real_training"]
+        selected = _fixed_steps(
+            selected,
+            2 if smoke else int(schedule["steps"]),
+            len(data.daily_split("train")),
+            int(schedule["batch_size"]),
+        )
+        if cell.get("transfer_mode") == "full_finetune":
+            for key in (
+                "warmup_steps",
+                "warmup_start_lr",
+                "weight_decay",
+                "gradient_clip",
+            ):
+                if key in schedule:
+                    selected["training"][key] = schedule[key]
+            selected["training"].update(schedule["profiles"]["full_finetune"])
+    return _common_model_config(selected, config, data, seed)
+
+
 def _fit_cell(cell, config, data, seed, smoke):
     if cell["kind"] == "baseline":
         method = cell["backend"]
-        selected = load_config(ROOT / BASELINE_CONFIGS[method])
-        if method in STOCHASTIC_BASELINES:
-            schedule = config["dat"]["real_training"]
-            selected = _fixed_steps(
-                selected,
-                2 if smoke else int(config["dat"]["real_training"]["steps"]),
-                len(data.daily_split("train")),
-                int(schedule["batch_size"]),
-            )
-            if cell.get("transfer_mode") == "full_finetune":
-                for key in (
-                    "warmup_steps",
-                    "warmup_start_lr",
-                    "weight_decay",
-                    "gradient_clip",
-                ):
-                    if key in schedule:
-                        selected["training"][key] = schedule[key]
-                selected["training"].update(schedule["profiles"]["full_finetune"])
-        selected = _common_model_config(selected, config, data, seed)
+        selected = _baseline_cell_config(cell, config, data, seed, smoke)
         if cell.get("transfer_mode") == "full_finetune":
             from .baseline_transfer import fit_transfer_predict, synthetic_checkpoint
 
@@ -640,6 +661,86 @@ def _fit_cell(cell, config, data, seed, smoke):
     return prediction[:, 0], result, artifact
 
 
+def _replay_cell_artifact(cell, config, data, seed, smoke, artifact_path):
+    """Recompute test predictions from one completed interrupted-run checkpoint."""
+
+    artifact = torch.load(artifact_path, map_location="cpu", weights_only=False)
+    if cell["kind"] == "baseline":
+        method = cell["backend"]
+        selected = _baseline_cell_config(cell, config, data, seed, smoke)
+    elif cell["kind"] == "DAT":
+        method = "DAT"
+        selected = _dat_config(config, data, seed, cell)
+        settings = _transfer_settings(config, cell, seed)
+        expected_base = Path(settings["checkpoint"]).resolve()
+        recorded_base = artifact.get("base_checkpoint")
+        if (
+            artifact.get("transfer_mode") != cell.get("transfer_mode")
+            or recorded_base is None
+            or Path(recorded_base).resolve() != expected_base
+        ):
+            raise ValueError(f"DAT replay provenance mismatch for seed {seed}")
+        adapters = artifact.get("scalar_adapters")
+        tau = _single_tau_target(config)[0]
+        if (
+            not isinstance(adapters, list)
+            or len(adapters) != 1
+            or not np.isclose(float(adapters[0].get("tau", np.nan)), tau, rtol=0.0, atol=1e-12)
+        ):
+            raise ValueError(f"DAT replay adapter mismatch for seed {seed}")
+    else:
+        raise ValueError(f"{cell['label']} has no replayable fitted artifact")
+
+    from .registry import backend as model_backend
+
+    prediction = model_backend(method, "inference").predict_artifact(artifact, data, selected)
+    values = np.asarray(prediction, dtype=float)
+    if values.ndim == 2 and values.shape[1] == 1:
+        values = values[:, 0]
+    expected = len(data.daily_split("test"))
+    if values.shape != (expected,) or not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError(f"Invalid replayed prediction for {cell['label']} seed {seed}")
+    return values
+
+
+def _validate_resumed_training(cell, config, data, seed, smoke, training_path):
+    """Reject stale or partially written neural training sidecars before replay."""
+
+    training = json.loads(training_path.read_text(encoding="utf-8"))
+    expected_steps = 2 if smoke else int(config["dat"]["real_training"]["steps"])
+    if cell["kind"] == "DAT":
+        tau = str(_single_tau_target(config)[0])
+        scalar = training.get("scalar_fits", {}).get(tau, {})
+        if (
+            training.get("training_mode") != cell.get("transfer_mode")
+            or int(scalar.get("optimizer_steps", -1)) != expected_steps
+            or scalar.get("checkpoint_policy") != "fixed_final"
+            or scalar.get("validation_used") is not False
+        ):
+            raise ValueError(f"DAT training provenance mismatch for seed {seed}")
+    elif cell["kind"] == "baseline" and cell["backend"] in STOCHASTIC_BASELINES:
+        if (
+            int(training.get("optimizer_steps", -1)) != expected_steps
+            or training.get("checkpoint_policy") != "fixed_final"
+            or training.get("validation_used") is not False
+        ):
+            raise ValueError(f"Baseline training provenance mismatch for {cell['label']} seed {seed}")
+        if cell.get("transfer_mode") == "full_finetune":
+            from .baseline_transfer import synthetic_checkpoint
+
+            expected = synthetic_checkpoint(
+                _baseline_cell_config(cell, config, data, seed, smoke),
+                cell["backend"],
+                seed,
+            )
+            if (
+                training.get("transfer_mode") != "full_finetune"
+                or training.get("pretraining_sha256") != sha256(expected)
+            ):
+                raise ValueError(f"Baseline transfer provenance mismatch for {cell['label']} seed {seed}")
+    return training
+
+
 def _cell_cache_key(cell):
     return tuple((key, json.dumps(value, sort_keys=True)) for key, value in sorted(cell.items()) if key != "label")
 
@@ -650,7 +751,7 @@ def _seeds_for(cell, config):
 
 
 def run_real_group(config, group, smoke=False, _shared_cache=None):
-    """Run P1, P2, P3, or all three on the untouched final-2020 fold."""
+    """Run P1, P2, P3, or all three on the fixed 2019 test period."""
     if bool(smoke) != _is_smoke_runtime(config):
         raise ValueError("Smoke real experiments must use the isolated smoke output namespace")
     if group == "all":
@@ -658,27 +759,30 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         return {name: str(run_real_group(config, name, smoke, shared_cache)) for name in GROUP_NAMES}
     if group not in GROUP_NAMES:
         raise ValueError("Real group must be comparison, ablation, information, or all")
-    data = FoldData(_path(config["data"]["processed_root"]) / config["data"]["fold"])
-    _validate_real_fold(config, data)
+    data = _load_real_test_data(config)
     output = _path(config["output"]["root"]) / "real" / GROUP_NAMES[group]
+    plan = experiment_plan(config, group)
+    plan_payload = {
+        "group": group,
+        "cells": plan,
+        "smoke": bool(smoke),
+        "config_hash": config.get("_meta", {}).get("config_hash"),
+    }
+    resumed = False
     if output.exists():
         manifest_path = output / "manifest.json"
         if manifest_path.is_file():
             existing = json.loads(manifest_path.read_text(encoding="utf-8"))
             if existing.get("complete") and existing.get("config_hash") == config.get("_meta", {}).get("config_hash"):
                 return output
-        raise ValueError(f"Incomplete or incompatible real-study output exists: {output}")
-    output.mkdir(parents=True)
-    plan = experiment_plan(config, group)
-    save_json(
-        output / "plan.json",
-        {
-            "group": group,
-            "cells": plan,
-            "smoke": bool(smoke),
-            "config_hash": config.get("_meta", {}).get("config_hash"),
-        },
-    )
+            raise ValueError(f"Incompatible completed real-study output exists: {output}")
+        plan_path = output / "plan.json"
+        if not plan_path.is_file() or json.loads(plan_path.read_text(encoding="utf-8")) != plan_payload:
+            raise ValueError(f"Incomplete real-study output has incompatible provenance: {output}")
+        resumed = True
+    else:
+        output.mkdir(parents=True)
+        save_json(output / "plan.json", plan_payload)
     predictions, seed_records = {}, []
     cache = {} if _shared_cache is None else _shared_cache
     for cell in plan:
@@ -690,16 +794,36 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         values = []
         cell_seeds = _seeds_for(cell, config)
         for seed in cell_seeds:
-            prediction, training, artifact = _fit_cell(cell, config, data, seed, smoke)
+            cell_dir = output / "fits" / cell["label"] / str(seed)
+            artifact_path = cell_dir / "artifact.pt"
+            training_path = cell_dir / "training.json"
+            completed_pair = artifact_path.is_file() and training_path.is_file()
+            if artifact_path.is_file() != training_path.is_file():
+                raise ValueError(f"Incomplete checkpoint pair cannot be resumed: {cell_dir}")
+            if completed_pair:
+                _validate_resumed_training(
+                    cell, config, data, seed, smoke, training_path
+                )
+                prediction = _replay_cell_artifact(
+                    cell, config, data, seed, smoke, artifact_path
+                )
+                seed_records.append(
+                    {
+                        "method": cell["label"],
+                        "seed": seed,
+                        "resumed_from_checkpoint": str(artifact_path),
+                    }
+                )
+            else:
+                prediction, training, artifact = _fit_cell(cell, config, data, seed, smoke)
+                cell_dir.mkdir(parents=True)
+                save_json(training_path, training)
+                if artifact is not None:
+                    torch.save(artifact, artifact_path)
+                seed_records.append({"method": cell["label"], "seed": seed})
             if prediction.shape != (len(data.daily_split("test")),):
                 raise ValueError("A method returned misaligned predictions")
             values.append(prediction)
-            cell_dir = output / "fits" / cell["label"] / str(seed)
-            cell_dir.mkdir(parents=True)
-            save_json(cell_dir / "training.json", training)
-            if artifact is not None:
-                torch.save(artifact, cell_dir / "artifact.pt")
-            seed_records.append({"method": cell["label"], "seed": seed})
         payload = {"values": np.vstack(values), "seeds": cell_seeds, "source": cell["label"]}
         predictions[cell["label"]] = payload
         cache[key] = payload
@@ -792,6 +916,10 @@ def run_real_group(config, group, smoke=False, _shared_cache=None):
         "name": GROUP_NAMES[group],
         "config_hash": config.get("_meta", {}).get("config_hash"),
         "data_identity": data.identity,
+        "source_evaluation_role": data.source_role,
+        "validation_used": False,
+        "resumed_interrupted_run": resumed,
+        "checkpoint_policy": config["dat"]["real_training"]["checkpoint_policy"],
         "evaluation_period": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
         "training_protocol": config["data"]["training_protocol"],
         "metrics": ["MeanCost", f"Coverage_{tau:g}", f"SL_{target:g}", "Pinball", "P"],
@@ -861,8 +989,7 @@ def run_dat_full_ablation(config, smoke=False):
 
     if bool(smoke) != _is_smoke_runtime(config):
         raise ValueError("Smoke DAT PT-Full runs must use the isolated smoke output namespace")
-    data = FoldData(_path(config["data"]["processed_root"]) / config["data"]["fold"])
-    _validate_real_fold(config, data)
+    data = _load_real_test_data(config)
     output = _path(config["output"]["root"]) / "real" / DAT_FULL_GROUP
     if output.exists():
         manifest_path = output / "manifest.json"
@@ -965,6 +1092,9 @@ def run_dat_full_ablation(config, smoke=False):
             "name": DAT_FULL_GROUP,
             "config_hash": config.get("_meta", {}).get("config_hash"),
             "data_identity": data.identity,
+            "source_evaluation_role": data.source_role,
+            "validation_used": False,
+            "checkpoint_policy": config["dat"]["real_training"]["checkpoint_policy"],
             "evaluation_period": [str(config["data"]["test_start"]), str(config["data"]["test_end"])],
             "training_protocol": config["data"]["training_protocol"],
             "methods": ["DAT", "PT-Full-FT", "SAA", "PerfectForesight"],

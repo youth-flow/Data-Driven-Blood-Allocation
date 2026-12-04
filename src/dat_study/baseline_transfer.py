@@ -1,8 +1,8 @@
 """Matched synthetic-pretraining to real-data transfer for neural baselines.
 
 The four supported baselines are initialized from their seed-matched
-EC-MoPE-MLE synthetic fit, fully fine-tuned on 2013--2018, selected by the
-common 2019 operational validation score, and evaluated only on 2020.
+EC-MoPE-H synthetic fit, fully fine-tuned on 2013--2018 for a fixed
+optimization budget, and evaluated on 2019.  Test labels never select weights.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ from .runtime import (
     device_for,
     loader,
     prepare_fit,
-    score_prediction,
     to_device,
 )
 from .tabular import PsiFeatures
@@ -30,20 +29,22 @@ from .tabular import PsiFeatures
 SUPPORTED_METHODS = frozenset(("NN-PTO", "Set-PTO", "NN-QR", "Set-QR"))
 
 
-def _synthetic_performance_root(config) -> Path:
+def synthetic_pretraining_root(config) -> Path:
+    """Return the isolated EC-MoPE-H main-pretraining bundle."""
+
     if "output_root" in config:
         output_root = config["output_root"]
     else:
         output_root = config["output"]["root"]
-    return Path(output_root).resolve() / "synthetic" / "mle-performance"
+    return Path(output_root).resolve() / "synthetic" / "ec-mope-h-main-pretraining"
 
 
 def synthetic_checkpoint(config, method: str, seed: int) -> Path:
-    """Return one verified seed-matched EC-MoPE-MLE pretraining artifact."""
+    """Return one verified seed-matched EC-MoPE-H pretraining artifact."""
 
     if method not in SUPPORTED_METHODS:
         raise ValueError(f"Unsupported neural baseline transfer method: {method}")
-    root = _synthetic_performance_root(config)
+    root = synthetic_pretraining_root(config)
     fit_dir = root / "fits" / method / str(int(seed))
     artifact, record = fit_dir / "artifact.pt", fit_dir / "fit.json"
     if not artifact.is_file() or not record.is_file():
@@ -65,7 +66,7 @@ def synthetic_checkpoint(config, method: str, seed: int) -> Path:
 def dat_synthetic_checkpoint(config, seed: int) -> Path:
     """Return one verified seed-matched full-DAT synthetic checkpoint."""
 
-    root = _synthetic_performance_root(config)
+    root = synthetic_pretraining_root(config)
     fit_dir = root / "fits" / "DAT" / str(int(seed))
     record = fit_dir / "fit.json"
     if not record.is_file():
@@ -127,32 +128,14 @@ def _learning_rate(settings):
     return value
 
 
-def _validation_record(epoch, steps, score, config, learning_rate):
-    """Return one common validation row, including the untouched epoch-0 base."""
-
-    row = {
-        "epoch": int(epoch),
-        "optimizer_steps": int(steps),
-        "learning_rate": float(learning_rate),
-        "validation_score": float(score),
-    }
-    metric = config.get("selection_metric", "pinball")
-    if metric == "MeanCost":
-        row["validation_MeanCost"] = -float(score)
-    elif metric == "pinball":
-        row["validation_pinball"] = -float(score)
-    return row
-
-
 def _fixed_tabular_transfer(method, data, config, state):
     module = backend(method, "training")
     training, evaluation, validation, epochs = prepare_fit(data, config)
-    if validation is None:
-        raise ValueError("Neural baseline transfer requires the independent 2019 validation split")
+    if validation is not None:
+        raise ValueError("Fixed-final transfer forbids a validation split")
     features = PsiFeatures().fit(data)
     train_x = features.transform(data, training.daily)
     evaluation_x = features.transform(data, evaluation.daily)
-    validation_x = features.transform(data, validation.daily)
     if method == "NN-PTO":
         model = module._new_model(data, config)
         unit = float(config["nb"]["demand_unit"])
@@ -190,10 +173,7 @@ def _fixed_tabular_transfer(method, data, config, state):
     optimizer = _optimizer(model, settings)
     schedule = _learning_rate(settings)
     batch_size, maximum_steps = int(settings["batch_size"]), int(settings["max_steps"])
-    initial_score = score_prediction(predict(validation_x), validation, data, config)
-    best, best_epoch, best_state = initial_score, 0, cpu_state(model)
-    history = [_validation_record(0, 0, initial_score, config, schedule(0))]
-    steps = 0
+    history, steps, completed_epochs = [], 0, 0
     for epoch in range(int(epochs)):
         generator = torch.Generator().manual_seed(int(config["seed"]) + epoch)
         permutation = torch.randperm(len(x), generator=generator)
@@ -216,51 +196,39 @@ def _fixed_tabular_transfer(method, data, config, state):
             total += float(loss.detach()) * rows
             count += rows
             steps += 1
-        validation_prediction = predict(validation_x)
-        validation_score = score_prediction(validation_prediction, validation, data, config)
-        row = _validation_record(
-            epoch + 1,
-            steps,
-            validation_score,
-            config,
-            schedule(max(0, steps - 1)),
-        )
-        row[loss_name] = total / max(1, count)
+        completed_epochs = epoch + 1
+        row = {
+            "epoch": completed_epochs,
+            "optimizer_steps": steps,
+            "learning_rate": schedule(max(0, steps - 1)),
+            loss_name: total / max(1, count),
+        }
         history.append(row)
-        if validation_score > best:
-            best, best_epoch, best_state = validation_score, epoch + 1, cpu_state(model)
         if steps >= maximum_steps:
             break
-    if steps != maximum_steps or best_state is None:
+    if steps != maximum_steps:
         raise RuntimeError(f"{method} transfer produced {steps} optimizer steps; expected {maximum_steps}")
-    model.load_state_dict(best_state)
     return predict(evaluation_x), model, {
-        "epochs": best_epoch,
+        "epochs": completed_epochs,
         "optimizer_steps": steps,
         "history": history,
-        "validation_score": float(best),
+        "checkpoint_policy": "fixed_final",
+        "validation_used": False,
     }
 
 
 def _set_transfer(method, data, config, state):
     module = backend(method, "training")
     training, evaluation, validation, epochs = prepare_fit(data, config)
-    if validation is None:
-        raise ValueError("Neural baseline transfer requires the independent 2019 validation split")
+    if validation is not None:
+        raise ValueError("Fixed-final transfer forbids a validation split")
     model = module.new_model(data, config)
     model.load_state_dict(state, strict=True)
     settings = config["training"]
     optimizer = _optimizer(model, settings)
     schedule = _learning_rate(settings)
     maximum_steps = int(settings["max_steps"])
-    if method == "Set-PTO":
-        initial_prediction = module.predict(model, method, validation, data, config)
-    else:
-        initial_prediction = module.predict(model, validation, config)
-    initial_score = score_prediction(initial_prediction, validation, data, config)
-    best, best_epoch, best_state = initial_score, 0, cpu_state(model)
-    history = [_validation_record(0, 0, initial_score, config, schedule(0))]
-    steps = 0
+    history, steps, completed_epochs = [], 0, 0
     for epoch in range(int(epochs)):
         total, count = 0.0, 0
         model.train()
@@ -287,36 +255,28 @@ def _set_transfer(method, data, config, state):
             total += float(loss.detach()) * rows
             count += rows
             steps += 1
-        if method == "Set-PTO":
-            validation_prediction = module.predict(model, method, validation, data, config)
-        else:
-            validation_prediction = module.predict(model, validation, config)
-        validation_score = score_prediction(validation_prediction, validation, data, config)
-        row = _validation_record(
-            epoch + 1,
-            steps,
-            validation_score,
-            config,
-            schedule(max(0, steps - 1)),
-        )
-        row[loss_name] = total / max(1, count)
+        completed_epochs = epoch + 1
+        row = {
+            "epoch": completed_epochs,
+            "optimizer_steps": steps,
+            "learning_rate": schedule(max(0, steps - 1)),
+            loss_name: total / max(1, count),
+        }
         history.append(row)
-        if validation_score > best:
-            best, best_epoch, best_state = validation_score, epoch + 1, cpu_state(model)
         if steps >= maximum_steps:
             break
-    if steps != maximum_steps or best_state is None:
+    if steps != maximum_steps:
         raise RuntimeError(f"{method} transfer produced {steps} optimizer steps; expected {maximum_steps}")
-    model.load_state_dict(best_state)
     if method == "Set-PTO":
         prediction = module.predict(model, method, evaluation, data, config)
     else:
         prediction = module.predict(model, evaluation, config)
     return prediction, model, {
-        "epochs": best_epoch,
+        "epochs": completed_epochs,
         "optimizer_steps": steps,
         "history": history,
-        "validation_score": float(best),
+        "checkpoint_policy": "fixed_final",
+        "validation_used": False,
     }
 
 
@@ -356,4 +316,5 @@ __all__ = [
     "dat_synthetic_checkpoint",
     "fit_transfer_predict",
     "synthetic_checkpoint",
+    "synthetic_pretraining_root",
 ]

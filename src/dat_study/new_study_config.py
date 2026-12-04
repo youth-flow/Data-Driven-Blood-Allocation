@@ -2,8 +2,8 @@
 
 The old repository contains several historical experiment configurations.  This
 module intentionally accepts only the frozen design used by
-``scripts/run_new_study.py`` so that a stale validation split, MDCEV rank, or
-performance metric cannot silently enter the new results.
+``scripts/run_new_study.py`` so that a stale evaluation split, checkpoint
+selection rule, or performance metric cannot silently enter the new results.
 """
 
 from __future__ import annotations
@@ -143,28 +143,25 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         raise NewStudyConfigError("seed must be an integer")
 
     data = _mapping(config["data"], "data")
-    _require(
-        data,
-        {
+    expected_data_keys = {
             "processed_root",
             "fold",
             "train_start",
             "train_end",
-            "train_validation_gap_start",
-            "train_validation_gap_end",
-            "validation_start",
-            "validation_end",
-            "validation_test_gap_start",
-            "validation_test_gap_end",
+            "train_test_gap_start",
+            "train_test_gap_end",
             "test_start",
             "test_end",
+            "source_test_role",
             "training_protocol",
             "patient_dim",
             "operational_day_dim",
             "inventory_dim",
-        },
-        "data",
-    )
+    }
+    _require(data, expected_data_keys, "data")
+    unknown_data_keys = set(data) - expected_data_keys
+    if unknown_data_keys:
+        raise NewStudyConfigError(f"Unknown data configuration keys: {sorted(unknown_data_keys)}")
     if data["fold"] != "study2019_2020":
         raise NewStudyConfigError("The new study uses the strict study2019_2020 fold only")
     dates = {
@@ -172,12 +169,8 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         for name in (
             "train_start",
             "train_end",
-            "train_validation_gap_start",
-            "train_validation_gap_end",
-            "validation_start",
-            "validation_end",
-            "validation_test_gap_start",
-            "validation_test_gap_end",
+            "train_test_gap_start",
+            "train_test_gap_end",
             "test_start",
             "test_end",
         )
@@ -185,37 +178,29 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     expected_dates = {
         "train_start": date(2013, 1, 18),
         "train_end": date(2018, 12, 28),
-        "train_validation_gap_start": date(2018, 12, 29),
-        "train_validation_gap_end": date(2018, 12, 31),
-        "validation_start": date(2019, 1, 1),
-        "validation_end": date(2019, 12, 28),
-        "validation_test_gap_start": date(2019, 12, 29),
-        "validation_test_gap_end": date(2019, 12, 31),
-        "test_start": date(2020, 1, 1),
-        "test_end": date(2020, 11, 30),
+        "train_test_gap_start": date(2018, 12, 29),
+        "train_test_gap_end": date(2018, 12, 31),
+        "test_start": date(2019, 1, 1),
+        "test_end": date(2019, 12, 28),
     }
     if dates != expected_dates:
         raise NewStudyConfigError(
             "The frozen protocol is train=2013-01-18..2018-12-28, "
-            "validation=2019-01-01..2019-12-28, and test=2020-01-01..2020-11-30"
+            "test=2019-01-01..2019-12-28, with no separate validation period"
         )
-    if dates["test_start"] != date(2020, 1, 1) or dates["test_end"] != date(2020, 11, 30):
-        raise NewStudyConfigError("The untouched test window must be 2020-01-01 through 2020-11-30")
     if not (
         dates["train_start"]
         <= dates["train_end"]
-        < dates["train_validation_gap_start"]
-        <= dates["train_validation_gap_end"]
-        < dates["validation_start"]
-        <= dates["validation_end"]
-        < dates["validation_test_gap_start"]
-        <= dates["validation_test_gap_end"]
+        < dates["train_test_gap_start"]
+        <= dates["train_test_gap_end"]
         < dates["test_start"]
         <= dates["test_end"]
     ):
-        raise NewStudyConfigError("Training, validation, gaps, and test dates are not chronological")
-    if data["training_protocol"] != "train_2013_2018_validate_2019_test_2020":
-        raise NewStudyConfigError("2019 and 2020 must remain independent validation and test periods")
+        raise NewStudyConfigError("Training, the request-overlap gap, and test dates are not chronological")
+    if data["source_test_role"] != "validation":
+        raise NewStudyConfigError("The immutable processed fold must expose its 2019 rows through source_test_role")
+    if data["training_protocol"] != "train_2013_2018_test_2019_fixed_final":
+        raise NewStudyConfigError("The real study must train through 2018 and use 2019 only as fixed-final test")
     if (data["patient_dim"], data["operational_day_dim"], data["inventory_dim"]) != (17, 22, 1):
         raise NewStudyConfigError("The real-data contract is patient=17, operational day=22, inventory=1")
 
@@ -292,6 +277,7 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         {
             "metric",
             "eligibility",
+            "period",
             "rank_candidates",
             "gamma_anchor_candidates",
             "screen_draws",
@@ -312,6 +298,7 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         or anchors != EXPECTED_GAMMA_ANCHORS
         or selection["metric"] != "MeanCost"
         or selection["eligibility"] != "formal_MLE_converged"
+        or [str(value) for value in selection["period"]] != ["2019-01-01", "2019-12-28"]
         or int(selection["screen_draws"]) != 512
         or int(selection["final_draws"]) != 2048
         or selection["common_random_numbers"] is not True
@@ -390,6 +377,7 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
             "expert_artifact_root",
             "feature_calibration_artifact",
             "synthetic_root",
+            "hierarchical_neighbor_k",
             "training_days",
             "diagnostic_days",
             "feature_seed",
@@ -399,7 +387,6 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
             "demand_unit",
             "patient_count_upper",
             "primary_variant",
-            "robustness_variant",
             "common_random_numbers",
         },
         "ec_mope_pretraining",
@@ -413,16 +400,13 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
         or int(ec_mope["diagnostic_seed"]) != 2026111402
         or int(ec_mope["chunk_days"]) != 2048
         or int(ec_mope["expert_batch_size"]) != 512
+        or int(ec_mope["hierarchical_neighbor_k"]) != 3
         or not math.isclose(float(ec_mope["demand_unit"]), 0.5, rel_tol=0.0, abs_tol=1e-12)
         or int(ec_mope["patient_count_upper"]) != 136
     ):
         raise NewStudyConfigError("EC-MoPE generation budget or empirical support differs from the frozen design")
-    if (
-        ec_mope["primary_variant"] != "EC-MoPE-MLE"
-        or ec_mope["robustness_variant"] != "EC-MoPE-EW"
-        or ec_mope["common_random_numbers"] is not True
-    ):
-        raise NewStudyConfigError("EC-MoPE requires MLE primary weights and an equal-weight CRN robustness variant")
+    if ec_mope["primary_variant"] != "EC-MoPE-H" or ec_mope["common_random_numbers"] is not False:
+        raise NewStudyConfigError("EC-MoPE-H uses only the fitted global MLE gate and no redundant EW variant")
 
     dat = _mapping(config["dat"], "dat")
     _require(
@@ -477,7 +461,15 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     real_training = _mapping(dat["real_training"], "dat.real_training")
     _require(
         real_training,
-        {"steps", "batch_size", "warmup_steps", "warmup_start_lr", "weight_decay", "profiles"},
+        {
+            "steps",
+            "batch_size",
+            "checkpoint_policy",
+            "warmup_steps",
+            "warmup_start_lr",
+            "weight_decay",
+            "profiles",
+        },
         "dat.real_training",
     )
     expected_real = {
@@ -489,6 +481,8 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     }
     if any(float(real_training[key]) != value for key, value in expected_real.items()):
         raise NewStudyConfigError("DAT real-data optimizer differs from the frozen 800-step profile")
+    if real_training["checkpoint_policy"] != "fixed_final":
+        raise NewStudyConfigError("Real-data fits must use the pre-specified final checkpoint without test selection")
     profiles = _mapping(real_training["profiles"], "dat.real_training.profiles")
     expected_profiles = {
         "lora": {"learning_rate": 0.0005, "minimum_lr": 0.00005},
@@ -500,13 +494,11 @@ def validate_new_study_config(config: Mapping[str, Any], *, repo_root: str | Pat
     if any(not isinstance(seed, int) for seed in _unique_sequence(dat["seeds"], "dat.seeds")):
         raise NewStudyConfigError("DAT seeds must be integers")
     checkpoints = _mapping(dat["pretrained_checkpoints"], "dat.pretrained_checkpoints")
-    expected_variants = {"full", "no_self_attention", "no_day_query", "mean_pool", "sum_pool"}
-    if set(checkpoints) != {"EC-MoPE-MLE", "EC-MoPE-EW"}:
-        raise NewStudyConfigError("DAT pretraining checkpoints must contain the MLE and equal-weight EC-MoPE variants")
-    mle_checkpoints = _mapping(checkpoints["EC-MoPE-MLE"], "dat.pretrained_checkpoints.EC-MoPE-MLE")
-    ew_checkpoints = _mapping(checkpoints["EC-MoPE-EW"], "dat.pretrained_checkpoints.EC-MoPE-EW")
-    if set(mle_checkpoints) != expected_variants or set(ew_checkpoints) != {"full"}:
-        raise NewStudyConfigError("EC-MoPE-MLE requires five P2 structures and EC-MoPE-EW requires full DAT only")
+    if set(checkpoints) != {"EC-MoPE-H"}:
+        raise NewStudyConfigError("DAT pretraining checkpoints must contain only the EC-MoPE-H primary variant")
+    h_checkpoints = _mapping(checkpoints["EC-MoPE-H"], "dat.pretrained_checkpoints.EC-MoPE-H")
+    if set(h_checkpoints) != {"full"}:
+        raise NewStudyConfigError("The minimal EC-MoPE-H main path requires only full DAT")
 
     transfer = _mapping(config["transfer"], "transfer")
     _require(transfer, {"primary_mode", "lora", "full_finetune_ablation", "synthetic_only_ablation"}, "transfer")

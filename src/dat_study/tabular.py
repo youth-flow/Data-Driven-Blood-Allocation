@@ -24,6 +24,7 @@ class PsiFeatures:
             "morning_t_v1",
             "synthetic_mech_dgp_v1",
             "synthetic_ec_mope_v1",
+            "synthetic_ec_mope_h_v1",
         }:
             raise ValueError("Unsupported tabular feature contract")
         if len(data.order_num_cols) != 17 or len(data.day_cols) != 22:

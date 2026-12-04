@@ -23,11 +23,11 @@ def test_new_study_config_freezes_data_decision_and_algorithms():
 
     assert config["data"]["fold"] == "study2019_2020"
     assert str(config["data"]["train_end"]) == "2018-12-28"
-    assert str(config["data"]["validation_start"]) == "2019-01-01"
-    assert str(config["data"]["validation_end"]) == "2019-12-28"
-    assert str(config["data"]["test_start"]) == "2020-01-01"
-    assert str(config["data"]["test_end"]) == "2020-11-30"
-    assert config["data"]["training_protocol"] == "train_2013_2018_validate_2019_test_2020"
+    assert "validation_start" not in config["data"]
+    assert str(config["data"]["test_start"]) == "2019-01-01"
+    assert str(config["data"]["test_end"]) == "2019-12-28"
+    assert config["data"]["source_test_role"] == "validation"
+    assert config["data"]["training_protocol"] == "train_2013_2018_test_2019_fixed_final"
     assert config["mech"]["rank"] == 0
     assert config["mech"]["role"] == "structured_pto_baseline"
     assert config["mech"]["outside_good"] == "linear"
@@ -37,6 +37,7 @@ def test_new_study_config_freezes_data_decision_and_algorithms():
     assert config["mech"]["selection"] == {
         "metric": "MeanCost",
         "eligibility": "formal_MLE_converged",
+        "period": ["2019-01-01", "2019-12-28"],
         "rank_candidates": [0, 1, 2, 4, 8],
         "gamma_anchor_candidates": [2.0, 3.0, 4.0, 4.5, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0],
         "screen_draws": 512,
@@ -60,9 +61,10 @@ def test_new_study_config_freezes_data_decision_and_algorithms():
         "weights_artifact": str(ROOT / "outputs/new/real/ec-mope/weights.json"),
         "expert_artifact_root": str(ROOT / "outputs/new/real/iid-seven"),
         "feature_calibration_artifact": str(
-            ROOT / "outputs/new/artifacts/ec_mope_feature_calibration_train2013_2018.json"
+            ROOT / "outputs/new/artifacts/ec_mope_h_feature_calibration_train2013_2018.json"
         ),
-        "synthetic_root": str(ROOT / "outputs/new/artifacts/ec_mope_pretraining_train2013_2018"),
+        "synthetic_root": str(ROOT / "outputs/new/artifacts/ec_mope_h_pretraining_train2013_2018"),
+        "hierarchical_neighbor_k": 3,
         "training_days": 262144,
         "diagnostic_days": 4096,
         "feature_seed": 2026111401,
@@ -71,15 +73,15 @@ def test_new_study_config_freezes_data_decision_and_algorithms():
         "expert_batch_size": 512,
         "demand_unit": 0.5,
         "patient_count_upper": 136,
-        "primary_variant": "EC-MoPE-MLE",
-        "robustness_variant": "EC-MoPE-EW",
-        "common_random_numbers": True,
+        "primary_variant": "EC-MoPE-H",
+        "common_random_numbers": False,
     }
     assert config["dat"]["pretraining"]["steps"] == 4096
     assert config["dat"]["pretraining"]["batch_size"] == 512
     assert config["dat"]["pretraining"]["precision"] == "fp32"
     assert config["dat"]["pretraining"]["num_workers"] == 4
     assert config["dat"]["real_training"]["steps"] == 800
+    assert config["dat"]["real_training"]["checkpoint_policy"] == "fixed_final"
     assert config["transfer"]["lora"]["rank"] == 4
     assert config["transfer"]["lora"]["alpha"] == 8.0
     assert config["transfer"]["lora"]["modules_to_save"] == [
@@ -88,14 +90,8 @@ def test_new_study_config_freezes_data_decision_and_algorithms():
         "query_norm",
         "memory_norm",
     ]
-    assert set(config["dat"]["pretrained_checkpoints"]["EC-MoPE-MLE"]) == {
-        "full",
-        "no_self_attention",
-        "no_day_query",
-        "mean_pool",
-        "sum_pool",
-    }
-    assert set(config["dat"]["pretrained_checkpoints"]["EC-MoPE-EW"]) == {"full"}
+    assert set(config["dat"]["pretrained_checkpoints"]) == {"EC-MoPE-H"}
+    assert set(config["dat"]["pretrained_checkpoints"]["EC-MoPE-H"]) == {"full"}
     assert config["decision"]["tau"] == 0.9
     assert config["decision"]["target_inventory"] == 280.0
 
@@ -152,17 +148,22 @@ def test_new_study_config_defines_p1_p2_p3_and_two_service_metrics():
         (lambda value: value["mech"].update(role="synthetic_pretraining_only"), "structured MDCEV-PTO"),
         (lambda value: value["ec_mope_pretraining"].update(training_days=131072), "262144 training days"),
         (lambda value: value["ec_mope_pretraining"].update(expert_batch_size=256), "generation budget"),
+        (lambda value: value["ec_mope_pretraining"].update(hierarchical_neighbor_k=20), "generation budget"),
         (
-            lambda value: value["ec_mope_pretraining"].update(primary_variant="EC-MoPE-EW"),
-            "MLE primary weights",
+            lambda value: value["ec_mope_pretraining"].update(primary_variant="EC-MoPE-P"),
+            "global MLE gate",
         ),
         (lambda value: value["dat"]["pretraining"].update(batch_size=128), "4096-step profile"),
         (lambda value: value["data"].update(train_end="2019-12-28"), "frozen protocol"),
-        (lambda value: value["data"].update(validation_start="2019-01-02"), "frozen protocol"),
-        (lambda value: value["data"].update(test_start="2019-01-01"), "frozen protocol"),
+        (lambda value: value["data"].update(validation_start="2019-01-02"), "Unknown data"),
+        (lambda value: value["data"].update(test_start="2020-01-01"), "frozen protocol"),
         (
             lambda value: value["data"].update(training_protocol="fixed_steps_no_validation"),
-            "independent validation and test",
+            "fixed-final test",
+        ),
+        (
+            lambda value: value["dat"]["real_training"].update(checkpoint_policy="validation_best"),
+            "final checkpoint",
         ),
         (lambda value: value["theory"].update(performance_comparisons=True), "no performance comparisons"),
         (lambda value: value["evaluation"]["metrics"].append("P_Oracle"), "obsolete ratios"),
@@ -189,8 +190,7 @@ def test_new_study_config_rejects_design_drift(mutate, message):
                 "command": "bridge",
                 "stage": "generate",
                 "scope": "ec_mope_synthetic_pretraining_bridge",
-                "ec_mope_primary_variant": "EC-MoPE-MLE",
-                "ec_mope_robustness_variant": "EC-MoPE-EW",
+                "ec_mope_primary_variant": "EC-MoPE-H",
             },
         ),
         (["real", "--group", "all"], {"command": "real", "protocols": ["P1", "P2", "P3"]}),
@@ -199,20 +199,16 @@ def test_new_study_config_rejects_design_drift(mutate, message):
             {"command": "real", "protocols": ["P2-DAT-FULL-FT"]},
         ),
         (
-            ["real", "--group", "iid-mdcev-saa"],
-            {"command": "real", "protocols": ["IID-MDCEV-SAA"]},
-        ),
-        (
-            ["real", "--group", "iid-nb"],
-            {"command": "real", "protocols": ["IID-NB-MDCEV-SAA-EXPLORATORY"]},
-        ),
-        (
-            ["real", "--group", "iid-seven"],
-            {"command": "real", "protocols": ["IID-SEVEN-PLUS-MDCEV"]},
-        ),
-        (
             ["real", "--group", "ec-mope"],
             {"command": "real", "protocols": ["EC-MoPE-WEIGHT-FIT"]},
+        ),
+        (
+            ["ec-mope-h"],
+            {
+                "command": "ec-mope-h",
+                "scope": "ec_mope_h_primary_pipeline",
+                "stages": ["calibrate", "generate", "main_pretraining", "real_P1_comparison"],
+            },
         ),
         (["summarize", "--run", "paper"], {"command": "summarize", "run": "paper"}),
     ],
@@ -229,8 +225,10 @@ def test_new_study_cli_dry_run_is_side_effect_free(arguments, expected):
     for key, value in expected.items():
         assert plan[key] == value
     assert plan["train_window"] == ["2013-01-18", "2018-12-28"]
-    assert plan["validation_window"] == ["2019-01-01", "2019-12-28"]
-    assert plan["test_window"] == ["2020-01-01", "2020-11-30"]
+    assert "validation_window" not in plan
+    assert plan["test_window"] == ["2019-01-01", "2019-12-28"]
+    assert plan["validation_used"] is False
+    assert plan["checkpoint_policy"] == "fixed_final"
     assert plan["synthetic_pretrain_days"] == 262144
     assert plan["dat_pretraining"]["steps"] == 4096
     assert plan["dat_real_training"]["steps"] == 800
@@ -256,7 +254,7 @@ def test_ec_mope_smoke_reads_formal_weights_but_writes_isolated_artifacts():
     plan = json.loads(completed.stdout)
     assert plan["ec_mope_weights"] == str(ROOT / "outputs/new/real/ec-mope/weights.json")
     assert plan["ec_mope_experts"] == str(ROOT / "outputs/new/real/iid-seven")
-    assert plan["synthetic_root"] == str(ROOT / "outputs/new/smoke/artifacts/ec_mope_pretraining")
+    assert plan["synthetic_root"] == str(ROOT / "outputs/new/smoke/artifacts/ec_mope_h_pretraining")
     assert plan["feature_calibration"] == str(
-        ROOT / "outputs/new/smoke/artifacts/ec_mope_feature_calibration.json"
+        ROOT / "outputs/new/smoke/artifacts/ec_mope_h_feature_calibration.json"
     )

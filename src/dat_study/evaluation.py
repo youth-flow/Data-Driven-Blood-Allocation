@@ -68,7 +68,7 @@ def paired_moving_block_bootstrap(
     Every method is resampled with the same calendar-day indices.  Differences
     are candidate minus reference, except P_vs_SAA where larger is better by
     definition.  The conditional-oracle P is deliberately absent because it is
-    not identified in the real 2020 test set.
+    not identified in the real test set.
     """
     if reference not in predictions:
         raise ValueError("Bootstrap reference is missing")

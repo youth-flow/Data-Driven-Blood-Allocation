@@ -141,7 +141,7 @@ def fit_predict(data, config, recipe=None):
     training, evaluation, _validation, epochs = prepare_fit(data, config, recipe)
     model = new_model(data, config)
     # Hyperparameters and optimizer budget are frozen a priori, so this first
-    # pass does not select a checkpoint on the 2019 validation outcomes.
+    # pass uses the pre-specified final checkpoint and never reads test labels.
     result = fit_daily(model, "Set-PTO", training, data, config, epochs, None)
     prediction = predict(model, "Set-PTO", evaluation, data, config)
     result.update(

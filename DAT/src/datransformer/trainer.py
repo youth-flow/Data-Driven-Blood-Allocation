@@ -243,6 +243,8 @@ def fit_daily(
         "epochs": best_epoch,
         "optimizer_steps": global_step,
         "history": history,
+        "checkpoint_policy": "validation_best" if validation is not None else "fixed_final",
+        "validation_used": validation is not None,
         **structural_parameter_counts(model),
     }
     if validation is not None:

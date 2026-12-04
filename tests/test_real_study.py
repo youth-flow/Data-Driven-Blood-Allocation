@@ -65,6 +65,7 @@ def test_real_study_provenance_requires_linear_outside_and_inventory_free_phi(mo
             "gamma_intercept_anchor": 6.0,
             "selection": {
                 "metric": "MeanCost",
+                "period": ["2019-01-01", "2019-12-28"],
                 "rank_candidates": [0, 1, 2, 4, 8],
                 "gamma_anchor_candidates": [2.0, 3.0, 4.0, 4.5, 6.0, 8.0],
             },
@@ -118,16 +119,15 @@ def test_real_study_provenance_requires_linear_outside_and_inventory_free_phi(mo
         real_study._mdcev_provenance(config)
 
 
-def test_real_fold_requires_independent_validation_and_test_periods():
+def test_real_fold_maps_the_immutable_2019_source_rows_to_test():
     config = {
         "data": {
             "train_start": "2013-01-18",
             "train_end": "2018-12-28",
-            "validation_start": "2019-01-01",
-            "validation_end": "2019-12-28",
-            "test_start": "2020-01-01",
-            "test_end": "2020-11-30",
-            "training_protocol": "train_2013_2018_validate_2019_test_2020",
+            "test_start": "2019-01-01",
+            "test_end": "2019-12-28",
+            "source_test_role": "validation",
+            "training_protocol": "train_2013_2018_test_2019_fixed_final",
             "patient_dim": 17,
             "operational_day_dim": 22,
             "inventory_dim": 1,
@@ -168,7 +168,7 @@ def test_real_fold_requires_independent_validation_and_test_periods():
 
     real_study._validate_real_fold(config, data)
     data.split["evaluation_roles"] = ["test"]
-    with pytest.raises(ValueError, match="independent 2019 validation"):
+    with pytest.raises(ValueError, match="does not contain"):
         real_study._validate_real_fold(config, data)
 
 
@@ -178,9 +178,7 @@ def test_ec_mope_target_selection_and_pretraining_diagnostics():
             "split": ["train", "train", "test", "test"],
             "D": [0.0, 0.0, 0.0, 0.0],
             "D_mle": [8.0, 12.0, 10.0, 14.0],
-            "D_ew": [7.5, 11.5, 9.5, 13.5],
             "oracle_q_mle": [15.0, 15.0, 12.0, 16.0],
-            "oracle_q_ew": [14.5, 14.5, 11.5, 15.5],
         }
     )
 
@@ -193,7 +191,7 @@ def test_ec_mope_target_selection_and_pretraining_diagnostics():
             return self.daily.loc[self.daily["split"].eq(role)].copy()
 
     synthetic = Synthetic()
-    target, oracle = real_study._select_ec_mope_target(synthetic, "EC-MoPE-MLE")
+    target, oracle = real_study._select_ec_mope_target(synthetic, "EC-MoPE-H")
     assert (target, oracle) == ("D_mle", "oracle_q_mle")
     np.testing.assert_array_equal(synthetic.daily.D, synthetic.daily.D_mle)
 
@@ -212,7 +210,7 @@ def test_ec_mope_target_selection_and_pretraining_diagnostics():
 def test_pretraining_sidecar_reuse_requires_full_data_and_teacher_identity():
     expected = {
         "complete": True,
-        "pretraining_variant": "EC-MoPE-MLE",
+        "pretraining_variant": "EC-MoPE-H",
         "structure": "full",
         "target_column": "D_mle",
         "oracle_column": "oracle_q_mle",
@@ -441,7 +439,7 @@ def test_iid_nb_uses_multiple_seeds_and_reports_saa_and_mdcev_contrasts(monkeypa
 
 
 def test_dat_full_runner_reuses_hashed_p1_reference_and_fits_only_full_ft(monkeypatch, tmp_path):
-    dates = pd.date_range("2020-01-01", periods=4)
+    dates = pd.date_range("2019-01-01", periods=4)
     train = pd.DataFrame(
         {
             "decision_day": pd.date_range("2018-12-20", periods=5),
@@ -453,12 +451,12 @@ def test_dat_full_runner_reuses_hashed_p1_reference_and_fits_only_full_ft(monkey
 
     class FakeFold:
         identity = "fake-fold"
+        source_role = "validation"
 
         def daily_split(self, split):
             return train.copy() if split == "train" else evaluation.copy()
 
-    monkeypatch.setattr(real_study, "FoldData", lambda _: FakeFold())
-    monkeypatch.setattr(real_study, "_validate_real_fold", lambda *_: None)
+    monkeypatch.setattr(real_study, "_load_real_test_data", lambda _: FakeFold())
     fitted_cells = []
 
     def fake_fit(cell, _config, _data, seed, _smoke):
@@ -476,18 +474,19 @@ def test_dat_full_runner_reuses_hashed_p1_reference_and_fits_only_full_ft(monkey
         "data": {
             "processed_root": str(tmp_path / "processed"),
             "fold": "study2019_2020",
-            "test_start": "2020-01-01",
-            "test_end": "2020-11-30",
-            "training_protocol": "train_2013_2018_validate_2019_test_2020",
+            "test_start": "2019-01-01",
+            "test_end": "2019-12-28",
+            "source_test_role": "validation",
+            "training_protocol": "train_2013_2018_test_2019_fixed_final",
         },
         "decision": {"tau": 0.9, "target_inventory": 280.0},
-        "dat": {"seeds": [1, 2]},
+        "dat": {"seeds": [1, 2], "real_training": {"checkpoint_policy": "fixed_final"}},
         "evaluation": {
             "bootstrap": {"replicates": 20, "block_days": 2, "robustness_block_days": 3},
         },
         "output": {"root": str(tmp_path / "output")},
     }
-    source = tmp_path / "output" / "real" / "P1-comparison"
+    source = tmp_path / "output" / "real" / real_study.GROUP_NAMES["comparison"]
     source.mkdir(parents=True)
     source_quantiles = source / "daily_quantiles.csv"
     pd.DataFrame(
@@ -505,7 +504,7 @@ def test_dat_full_runner_reuses_hashed_p1_reference_and_fits_only_full_ft(monkey
                 "group": "comparison",
                 "config_hash": "dat-full-test",
                 "data_identity": "fake-fold",
-                "evaluation_period": ["2020-01-01", "2020-11-30"],
+                "evaluation_period": ["2019-01-01", "2019-12-28"],
                 "artifacts": {"daily_quantiles.csv": real_study.sha256(source_quantiles)},
             }
         ),
@@ -525,6 +524,8 @@ def test_dat_full_runner_reuses_hashed_p1_reference_and_fits_only_full_ft(monkey
     assert manifest["group"] == "dat-full"
     assert manifest["source_p1_manifest_sha256"] == real_study.sha256(source_manifest)
     assert manifest["source_p1_daily_quantiles_sha256"] == real_study.sha256(source_quantiles)
+    assert manifest["validation_used"] is False
+    assert manifest["checkpoint_policy"] == "fixed_final"
 
     source_quantiles.write_text("tampered", encoding="utf-8")
     with pytest.raises(ValueError, match="manifest hash"):

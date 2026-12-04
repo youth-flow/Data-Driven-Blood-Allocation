@@ -1,0 +1,71 @@
+schema_version: 1
+study_name: controlled_mdcev_performance_v1
+output_root: outputs/controlled_mdcev_performance_v1
+
+dgp:
+  train_days: 262144
+  diagnostic_days: 16384
+  test_days: 32768
+  train_seed: 2026120201
+  diagnostic_seed: 2026120202
+  test_seed: 2026120203
+  generation_chunk_days: 8192
+  root_bisection_steps: 40
+
+decision:
+  tau: 0.9
+  target_inventory: 40.0
+  demand_lower: 0.0
+  demand_upper: 70.0
+
+training:
+  estimator_seeds: [20261130, 20261131, 20261132, 20261133, 20261134]
+  batch_size: 512
+  steps: 4096
+  warmup_steps: 256
+  qr_learning_rate: 0.001
+  qr_minimum_lr: 0.0001
+  pto_learning_rate: 0.0005
+  pto_minimum_lr: 0.00005
+  warmup_start_lr: 0.00001
+  adam_betas: [0.9, 0.999]
+  adam_epsilon: 0.00000001
+  weight_decay: 0.0001
+  gradient_clip: 1.0
+  dropout: 0.0
+  device: cuda
+  deterministic: true
+  use_tf32: false
+  fixed_final: true
+
+models:
+  hidden_width: 32
+  dat:
+    d_model: 32
+    num_heads: 4
+    ff_dim: 64
+    layer_norm_eps: 0.00001
+  pto_scale_floor: 0.0001
+
+wsaa:
+  n_estimators: 500
+  criterion: squared_error
+  bootstrap: true
+  max_features: 2
+  max_depth: null
+  min_samples_leaf: 256
+  min_samples_split: 512
+  max_leaf_nodes: null
+  min_impurity_decrease: 0.0
+  ccp_alpha: 0.0
+  oob_score: false
+  n_jobs: 10
+  prediction_jobs: 10
+
+inference:
+  bootstrap_replicates: 10000
+  bootstrap_seed: 2026120204
+  confidence_level: 0.95
+  bootstrap_chunk: 64
+  holm_alpha: 0.05
+

@@ -1,0 +1,24 @@
+schema_version: 1
+study_name: real_deepsets_nested_information_v1
+
+# Real-data-only experiment. The frozen split, optimizer, seeds, and decision
+# evaluation are inherited from the final scratch protocol.
+base_config: configs/real_deepsets_final.yaml
+output_root: outputs/real_deepsets_nested_information_v1
+exact_baseline_root: outputs/real_deepsets_final_v1
+
+information:
+  levels: [L0, L1, L2, L3]
+  # Patient token order is frozen in real_deepsets_data.PATIENT_COLUMNS.
+  # L1 exposes delta, request_use, request_reserve. L2 additionally exposes
+  # Hb, HCT, age, and ALT. L3 exposes the complete 17-dimensional token.
+  l1_patient_indices: [0, 1, 2]
+  l2_patient_indices: [0, 1, 2, 3, 4, 5, 6]
+  l3_patient_indices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+architecture:
+  day_dim: 15
+  patient_dim: 17
+  hidden_width: 32
+  pooling: mean
+  parameter_count: 9473

@@ -31,6 +31,7 @@ class FoldData:
             "morning_t_v1",
             "synthetic_mech_dgp_v1",
             "synthetic_ec_mope_v1",
+            "synthetic_ec_mope_h_v1",
         }:
             raise ValueError("Unsupported data contract")
         manifest = read_json(self.directory / "manifest.json")
@@ -45,7 +46,11 @@ class FoldData:
         self.inventory_position = "end"
         if (
             self.schema.get("schema_version")
-            not in {"synthetic_mech_dgp_v1", "synthetic_ec_mope_v1"}
+            not in {
+                "synthetic_mech_dgp_v1",
+                "synthetic_ec_mope_v1",
+                "synthetic_ec_mope_h_v1",
+            }
             and self.state["feature_fit_end"] != self.split["train_end"]
         ):
             raise ValueError("Feature fitting and training boundary mismatch")
@@ -363,6 +368,107 @@ class FoldData:
         self.daily = selected.copy().reset_index(drop=True)
         if self.orders is not None:
             self.orders = self.orders[self.orders.decision_day.isin(selected.decision_day)].copy()
+
+
+class TestWindowView:
+    """Expose one immutable evaluation window as the sole semantic test set.
+
+    This is a read-only view: the processed files and their training-only
+    scalers are never rewritten.  Evaluation periods other than the selected
+    source role are hidden from every model and training helper.
+    """
+
+    def __init__(self, source: FoldData, source_role: str, start, end):
+        if source_role not in source.evaluation_roles:
+            raise ValueError(f"Unknown source evaluation role: {source_role}")
+        start, end = pd.Timestamp(start), pd.Timestamp(end)
+        source_daily = source.daily_split(source_role)
+        selected_test = source_daily.loc[source_daily.decision_day.between(start, end)].copy()
+        if selected_test.empty or selected_test.decision_day.min() != start or selected_test.decision_day.max() != end:
+            raise ValueError("Requested test window is absent or incomplete in the immutable processed fold")
+        if len(selected_test) != len(source_daily):
+            raise ValueError("The semantic test window must consume the complete declared source role")
+
+        training = source.daily_split("train").copy()
+        selected_test.loc[:, "split"] = "test"
+        self._source = source
+        self.source_role = str(source_role)
+        self.test_start = start
+        self.test_end = end
+        self.daily = (
+            pd.concat([training, selected_test], ignore_index=True)
+            .sort_values("decision_day")
+            .reset_index(drop=True)
+        )
+        selected_days = set(self.daily.decision_day)
+        self.orders = (
+            None
+            if source.orders is None
+            else source.orders.loc[source.orders.decision_day.isin(selected_days)].copy()
+        )
+        self.evaluation_roles = ("test",)
+        self.eval_role = "test"
+        self.available_roles = ("train", "test")
+        self.split = {
+            "train_start": source.split["train_start"],
+            "train_end": source.split["train_end"],
+            "test_start": str(start.date()),
+            "test_end": str(end.date()),
+            "evaluation_role": "test",
+            "evaluation_roles": ["test"],
+            "source_evaluation_role": self.source_role,
+            "evaluation_is_retrospective": True,
+        }
+
+    def __getattr__(self, name):
+        return getattr(self._source, name)
+
+    def daily_split(self, split):
+        aliases = {"train": "train", "eval": "test", "test": "test"}
+        role = aliases.get(str(split), str(split))
+        if role not in self.available_roles:
+            raise ValueError("TestWindowView exposes only train and test")
+        return self.daily.loc[self.daily["split"].eq(role) & self.daily.supervised_eligible].copy()
+
+    def order_split(self, split):
+        if self.orders is None:
+            raise RuntimeError("TestWindowView is intended for the real morning_t_v1 fold")
+        days = self.daily_split(split).decision_day
+        return self.orders.loc[self.orders.decision_day.isin(days)].copy()
+
+    def patient_arrays(self, split):
+        frame = self.order_split(split)
+        daily = self.daily_split(split)
+        groups = frame.groupby("decision_day", sort=False).size().reindex(daily.decision_day, fill_value=0)
+        offsets = np.concatenate([[0], np.cumsum(groups.to_numpy(np.int64))])
+        return (
+            frame[self.order_num_cols].to_numpy(np.float32),
+            frame.real_demand.to_numpy(np.float32),
+            offsets,
+            daily.decision_day.to_numpy(),
+        )
+
+    def audit_summary(self):
+        result = self._source.audit_summary()
+        result.update(
+            evaluation_role="test",
+            evaluation_roles=["test"],
+            evaluation_days=len(self.daily_split("test")),
+            test_days=len(self.daily_split("test")),
+            source_evaluation_role=self.source_role,
+            hidden_evaluation_roles=[role for role in self._source.evaluation_roles if role != self.source_role],
+        )
+        result.pop("validation_days", None)
+        return result
+
+    def limit_for_smoke(self, train_days=32, eval_days=8):
+        selected = pd.concat(
+            [self.daily_split("train").head(train_days), self.daily_split("test").head(eval_days)],
+            ignore_index=True,
+        )
+        self.daily = selected.copy().reset_index(drop=True)
+        if self.orders is not None:
+            self.orders = self.orders.loc[self.orders.decision_day.isin(selected.decision_day)].copy()
 
 
 class DailySets(Dataset):
