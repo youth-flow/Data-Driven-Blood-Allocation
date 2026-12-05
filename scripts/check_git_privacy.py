@@ -71,6 +71,7 @@ SCRIPTS = {
     "scripts/run_real_models_core10.py",
     "scripts/run_real.py",
     "scripts/run_synthetic.py",
+    "scripts/tune_e2e_set.py",
     "scripts/run_synthetic_experiments.py",
     "scripts/run_v10_experiment.py",
 }

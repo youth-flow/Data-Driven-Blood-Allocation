@@ -106,6 +106,17 @@ python scripts/run_synthetic.py status
 python scripts/run_real.py status
 ```
 
+E2E-Set 的独立超参数敏感性入口为：
+
+```powershell
+python scripts/tune_e2e_set.py plan
+python scripts/tune_e2e_set.py screen --device cuda
+python scripts/tune_e2e_set.py confirm --device cuda
+```
+
+其配置位于 `configs/real_e2e_set_tuning.yaml`，结果写入
+`outputs/tuning/e2e_set_2019_v1`，不覆盖正式真实实验。
+
 调用链固定为：
 
 ```text
