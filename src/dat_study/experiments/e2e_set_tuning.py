@@ -66,6 +66,10 @@ def load_tuning_config(path: str | Path = DEFAULT_CONFIG) -> dict[str, Any]:
     seeds = list(map(int, config["confirm_seeds"]))
     if int(config["screen_seed"]) not in seeds or len(seeds) != len(set(seeds)):
         raise ValueError("The screen seed must be one of the unique confirmation seeds")
+    anchors = list(map(str, config.get("confirm_anchors", [BASELINE_ID])))
+    if BASELINE_ID not in anchors or len(anchors) != len(set(anchors)) or not set(anchors) <= set(ids):
+        raise ValueError("Confirmation anchors must be unique candidates and include T00-base")
+    config["confirm_anchors"] = anchors
     if not 1 <= int(config["confirm_top_k"]) < len(candidates):
         raise ValueError("confirm_top_k is invalid")
     return config
@@ -188,10 +192,11 @@ def confirm(tuning: Mapping[str, Any], *, device_override: str | None = None) ->
     if not screen_path.is_file():
         raise FileNotFoundError("Run the screen stage before confirmation")
     screen_result = pd.read_csv(screen_path)
-    nonbaseline = screen_result.loc[~screen_result["id"].eq(BASELINE_ID)].nlargest(
+    anchors = list(map(str, tuning["confirm_anchors"]))
+    nonbaseline = screen_result.loc[~screen_result["id"].isin(anchors)].nlargest(
         int(tuning["confirm_top_k"]), str(tuning["selection_metric"])
     )
-    selected = [BASELINE_ID, *nonbaseline["id"].astype(str).tolist()]
+    selected = [*anchors, *nonbaseline["id"].astype(str).tolist()]
     base = load_config(tuning["base_config"])
     data = load_real_dataset(base["data"]["root"])
     device = _device(base, device_override)
@@ -227,6 +232,7 @@ def plan(tuning: Mapping[str, Any]) -> dict[str, object]:
         "screen_candidates": len(tuning["candidates"]),
         "screen_seed": int(tuning["screen_seed"]),
         "confirm_top_k": int(tuning["confirm_top_k"]),
+        "confirm_anchors": list(map(str, tuning["confirm_anchors"])),
         "confirm_seeds": list(map(int, tuning["confirm_seeds"])),
         "candidate_ids": [str(candidate["id"]) for candidate in tuning["candidates"]],
     }

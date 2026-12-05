@@ -4,6 +4,7 @@ base_config: real.yaml
 output_root: outputs/tuning/e2e_set_2019_v1
 screen_seed: 20261130
 confirm_seeds: [20261130, 20261131, 20261132, 20261133, 20261134]
+confirm_anchors: [T00-base, T01-width16]
 confirm_top_k: 3
 selection_metric: P
 
@@ -24,3 +25,15 @@ candidates:
   - {id: T13-batch32, width: 32, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 32, steps: 1600, warmup_steps: 100}
   - {id: T14-batch128, width: 32, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 128, steps: 400, warmup_steps: 25}
   - {id: T15-combo, width: 64, peak_lr: 0.0005, min_lr: 0.00005, weight_decay: 0.00001, batch_size: 64, steps: 1200, warmup_steps: 75}
+  - {id: T16-width8, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T17-width12, width: 12, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T18-width24, width: 24, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T19-w16-lr3e-4, width: 16, peak_lr: 0.0003, min_lr: 0.00003, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T20-w16-lr5e-4, width: 16, peak_lr: 0.0005, min_lr: 0.00005, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T21-w16-lr7e-4, width: 16, peak_lr: 0.0007, min_lr: 0.00007, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T22-w16-steps400, width: 16, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 400, warmup_steps: 25}
+  - {id: T23-w16-steps600, width: 16, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38}
+  - {id: T24-w16-lr3e-4-s1200, width: 16, peak_lr: 0.0003, min_lr: 0.00003, weight_decay: 0.0001, batch_size: 64, steps: 1200, warmup_steps: 75}
+  - {id: T25-w16-lr5e-4-s1200, width: 16, peak_lr: 0.0005, min_lr: 0.00005, weight_decay: 0.0001, batch_size: 64, steps: 1200, warmup_steps: 75}
+  - {id: T26-w16-batch128, width: 16, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 128, steps: 400, warmup_steps: 25}
+  - {id: T27-w12-lr5e-4, width: 12, peak_lr: 0.0005, min_lr: 0.00005, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
