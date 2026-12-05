@@ -4,7 +4,8 @@ base_config: real.yaml
 output_root: outputs/tuning/e2e_set_2019_v1
 screen_seed: 20261130
 confirm_seeds: [20261130, 20261131, 20261132, 20261133, 20261134]
-confirm_anchors: [T00-base, T01-width16]
+confirm_anchors: [T00-base, T16-width8, T36-w8-steps600]
+confirm_pool: [T40-w8-steps500, T41-w8-steps550, T42-w8-steps650, T43-w8-steps700, T44-w8-s600-lr8e-4, T45-w8-s600-lr9e-4, T46-w8-s600-lr1p1e-3, T47-w8-s600-lr1p2e-3, T48-w8-s600-warm0, T49-w8-s600-warm20, T50-w8-s600-warm60, T51-w8-s600-wd0]
 confirm_top_k: 3
 selection_metric: P
 
@@ -37,3 +38,27 @@ candidates:
   - {id: T25-w16-lr5e-4-s1200, width: 16, peak_lr: 0.0005, min_lr: 0.00005, weight_decay: 0.0001, batch_size: 64, steps: 1200, warmup_steps: 75}
   - {id: T26-w16-batch128, width: 16, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 128, steps: 400, warmup_steps: 25}
   - {id: T27-w12-lr5e-4, width: 12, peak_lr: 0.0005, min_lr: 0.00005, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T28-width4, width: 4, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T29-width6, width: 6, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T30-width10, width: 10, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T31-w8-lr3e-4, width: 8, peak_lr: 0.0003, min_lr: 0.00003, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T32-w8-lr5e-4, width: 8, peak_lr: 0.0005, min_lr: 0.00005, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T33-w8-lr7e-4, width: 8, peak_lr: 0.0007, min_lr: 0.00007, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T34-w8-lr1p5e-3, width: 8, peak_lr: 0.0015, min_lr: 0.00015, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T35-w8-steps400, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 400, warmup_steps: 25}
+  - {id: T36-w8-steps600, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38}
+  - {id: T37-w8-batch128, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 128, steps: 400, warmup_steps: 25}
+  - {id: T38-w8-lr5e-4-s1200, width: 8, peak_lr: 0.0005, min_lr: 0.00005, weight_decay: 0.0001, batch_size: 64, steps: 1200, warmup_steps: 75}
+  - {id: T39-w6-lr5e-4, width: 6, peak_lr: 0.0005, min_lr: 0.00005, weight_decay: 0.0001, batch_size: 64, steps: 800, warmup_steps: 50}
+  - {id: T40-w8-steps500, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 500, warmup_steps: 31}
+  - {id: T41-w8-steps550, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 550, warmup_steps: 34}
+  - {id: T42-w8-steps650, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 650, warmup_steps: 41}
+  - {id: T43-w8-steps700, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 700, warmup_steps: 44}
+  - {id: T44-w8-s600-lr8e-4, width: 8, peak_lr: 0.0008, min_lr: 0.00008, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38}
+  - {id: T45-w8-s600-lr9e-4, width: 8, peak_lr: 0.0009, min_lr: 0.00009, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38}
+  - {id: T46-w8-s600-lr1p1e-3, width: 8, peak_lr: 0.0011, min_lr: 0.00011, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38}
+  - {id: T47-w8-s600-lr1p2e-3, width: 8, peak_lr: 0.0012, min_lr: 0.00012, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38}
+  - {id: T48-w8-s600-warm0, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 0}
+  - {id: T49-w8-s600-warm20, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 20}
+  - {id: T50-w8-s600-warm60, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 60}
+  - {id: T51-w8-s600-wd0, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0, batch_size: 64, steps: 600, warmup_steps: 38}

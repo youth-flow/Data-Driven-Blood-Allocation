@@ -70,6 +70,12 @@ def load_tuning_config(path: str | Path = DEFAULT_CONFIG) -> dict[str, Any]:
     if BASELINE_ID not in anchors or len(anchors) != len(set(anchors)) or not set(anchors) <= set(ids):
         raise ValueError("Confirmation anchors must be unique candidates and include T00-base")
     config["confirm_anchors"] = anchors
+    pool = list(map(str, config.get("confirm_pool", ids)))
+    if len(pool) != len(set(pool)) or not set(pool) <= set(ids) or set(pool) & set(anchors):
+        raise ValueError("The confirmation pool must contain unique non-anchor candidates")
+    if len(pool) < int(config["confirm_top_k"]):
+        raise ValueError("The confirmation pool is smaller than confirm_top_k")
+    config["confirm_pool"] = pool
     if not 1 <= int(config["confirm_top_k"]) < len(candidates):
         raise ValueError("confirm_top_k is invalid")
     return config
@@ -193,7 +199,8 @@ def confirm(tuning: Mapping[str, Any], *, device_override: str | None = None) ->
         raise FileNotFoundError("Run the screen stage before confirmation")
     screen_result = pd.read_csv(screen_path)
     anchors = list(map(str, tuning["confirm_anchors"]))
-    nonbaseline = screen_result.loc[~screen_result["id"].isin(anchors)].nlargest(
+    pool = set(map(str, tuning["confirm_pool"]))
+    nonbaseline = screen_result.loc[screen_result["id"].isin(pool)].nlargest(
         int(tuning["confirm_top_k"]), str(tuning["selection_metric"])
     )
     selected = [*anchors, *nonbaseline["id"].astype(str).tolist()]
@@ -233,6 +240,7 @@ def plan(tuning: Mapping[str, Any]) -> dict[str, object]:
         "screen_seed": int(tuning["screen_seed"]),
         "confirm_top_k": int(tuning["confirm_top_k"]),
         "confirm_anchors": list(map(str, tuning["confirm_anchors"])),
+        "confirm_pool": list(map(str, tuning["confirm_pool"])),
         "confirm_seeds": list(map(int, tuning["confirm_seeds"])),
         "candidate_ids": [str(candidate["id"]) for candidate in tuning["candidates"]],
     }
