@@ -1,0 +1,30 @@
+schema_version: 1
+protocol: ec_mope_h_v1
+
+data:
+  real_root: Data/real/processed
+  fit_split: train_2013_2018
+
+marginal:
+  type: hierarchical_empirical
+  neighbor_k: 3
+  count_feature: n_orders
+  copy_complete_patient_blocks: true
+  serialize_source_rows: false
+
+conditional:
+  experts: [L-PTO, NN-PTO, Set-PTO]
+  expert_parameters: frozen
+  within_expert_seed_aggregation: equal_probability_mixture
+
+gate:
+  type: constant_softmax
+  reference_expert: Set-PTO
+  free_parameters: 2
+  comparison: equal_weights
+
+generation:
+  days: 262144
+  seed: 2026120201
+  chunk_days: 8192
+  output: Data/synthetic/ec_mope_h

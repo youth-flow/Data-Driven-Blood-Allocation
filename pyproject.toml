@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dat-study"
 version = "0.3.0"
-description = "Reusable local blood-allocation experiments with a common morning data contract"
+description = "Controlled synthetic and real-data blood-allocation experiments"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24,<3", "pandas>=2.0,<4", "scipy>=1.10,<2", "scikit-learn>=1.3,<2", "torch>=2.2,<3", "PyYAML>=6,<7", "joblib>=1.3,<2"]
@@ -15,21 +15,25 @@ dev = ["pytest>=8,<10", "ruff>=0.8,<1", "build>=1,<2"]
 plots = ["matplotlib>=3.7,<4"]
 
 [tool.setuptools]
-packages = ["dat_study", "datransformer", "saa_experiment", "wsaa_experiment", "set_eto", "lqr_experiment", "deep_qr", "axid_synthetic"]
+packages = [
+    "dat_study", "dat_study.data", "dat_study.dgp", "dat_study.experiments",
+    "e2e", "pto", "wsaa", "saa", "ec_mope_dgp",
+]
 
 [tool.setuptools.package-dir]
 dat_study = "src/dat_study"
-datransformer = "DAT/src/datransformer"
-saa_experiment = "SAA/SAA/src/saa_experiment"
-wsaa_experiment = "SAA/wSAA/src/wsaa_experiment"
-set_eto = "ETO/Set-ETO/src/set_eto"
-lqr_experiment = "QR/LQR/src/lqr_experiment"
-deep_qr = "QR/DeepQR/src/deep_qr"
-axid_synthetic = "MECH-DGP/src/axid_synthetic"
+"dat_study.data" = "src/dat_study/data"
+"dat_study.dgp" = "src/dat_study/dgp"
+"dat_study.experiments" = "src/dat_study/experiments"
+e2e = "E2E/src/e2e"
+pto = "PTO/src/pto"
+wsaa = "wSAA/src/wsaa"
+saa = "SAA/src/saa"
+ec_mope_dgp = "EC-MoPE-DGP/src/ec_mope_dgp"
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src", "Data", "DAT/src", "SAA/SAA/src", "SAA/wSAA/src", "ETO/Set-ETO/src", "QR/LQR/src", "QR/DeepQR/src", "MECH-DGP/src"]
+testpaths = ["tests", "E2E/tests", "PTO/tests", "wSAA/tests", "SAA/tests", "EC-MoPE-DGP/tests"]
+pythonpath = ["src", "E2E/src", "PTO/src", "wSAA/src", "SAA/src", "EC-MoPE-DGP/src"]
 addopts = "-ra"
 
 [tool.ruff]

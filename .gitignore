@@ -1,6 +1,11 @@
 # Private local inputs, clinical references and all experiment outputs.
 /Data/*
-!/Data/数据预处理.py
+!/Data/real/
+!/Data/synthetic/
+/Data/real/*
+!/Data/real/preprocess.py
+/Data/synthetic/*
+!/Data/synthetic/generate.py
 /outputs/
 /output/
 /tmp/

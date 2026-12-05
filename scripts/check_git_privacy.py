@@ -10,8 +10,11 @@ import re
 import subprocess
 import sys
 
+# Deleted legacy paths remain allowlisted so full-history and pre-commit audits can
+# inspect the current index while the cleanup itself is still unstaged.
 ROOT_FILES = {"README.md", "NEW_STUDY.md", "CONTRIBUTING.md", "pyproject.toml", ".gitignore", ".gitattributes"}
 PREFIXES = ("src/", "tests/", "configs/", "docs/", "数值实验方案/", ".github/workflows/")
+PUBLIC_METHOD_PREFIXES = ("E2E/", "PTO/", "wSAA/", "SAA/", "EC-MoPE-DGP/")
 # Historical source prefixes are retained for auditing the existing root commit.
 MODEL_DIRS = (
     "DAT",
@@ -43,6 +46,8 @@ ROOT_FILES |= {f"{model}/README.md" for model in MODEL_DIRS}
 ROOT_FILES |= {
     "data/数据预处理.py",  # Historical path retained for full-history auditing.
     "Data/数据预处理.py",
+    "Data/real/preprocess.py",
+    "Data/synthetic/generate.py",
     ".githooks/pre-commit",
     ".githooks/pre-push",
 }
@@ -62,6 +67,10 @@ SCRIPTS = {
     "scripts/run_real_deepsets_final.py",
     "scripts/run_real_deepsets_nested_information.py",
     "scripts/run_real_deepsets_smooth_scratch.py",
+    "scripts/run_real_models_final.py",
+    "scripts/run_real_models_core10.py",
+    "scripts/run_real.py",
+    "scripts/run_synthetic.py",
     "scripts/run_synthetic_experiments.py",
     "scripts/run_v10_experiment.py",
 }
@@ -158,6 +167,8 @@ def allowed(path):
     if any(part.startswith((".env", ".private")) or part in PRIVATE_PARTS for part in p.parts):
         return False
     if path in ROOT_FILES or path in SCRIPTS:
+        return True
+    if path.startswith(PUBLIC_METHOD_PREFIXES) and p.suffix.lower() in SOURCE_EXTENSIONS:
         return True
     return path.startswith(PREFIXES) and p.suffix.lower() in SOURCE_EXTENSIONS
 

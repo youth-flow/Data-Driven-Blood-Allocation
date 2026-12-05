@@ -1,1 +1,1 @@
-"""Controlled theory, MECH pretraining, and frozen-2020 real experiments."""
+"""Controlled synthetic and real-data blood-allocation experiments."""

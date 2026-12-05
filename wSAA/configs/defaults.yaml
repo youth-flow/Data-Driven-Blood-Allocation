@@ -1,0 +1,6 @@
+family: wSAA
+variants: [kNN, Kernel, RF]
+quantile: 0.9
+rf:
+  n_estimators: 500
+  max_features: 1.0

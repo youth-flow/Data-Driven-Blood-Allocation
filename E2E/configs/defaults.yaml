@@ -1,0 +1,6 @@
+family: E2E
+variants: [L, NN, Set]
+loss: pinball
+quantile: 0.9
+hidden_width: 32
+set_pooling: mean

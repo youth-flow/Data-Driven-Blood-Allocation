@@ -1,0 +1,5 @@
+family: PTO
+variants: [L, NN, Set, Flat]
+distributions: [normal, lognormal]
+hidden_width: 32
+scale_floor: 0.0001
