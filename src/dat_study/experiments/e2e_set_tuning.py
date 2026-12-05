@@ -61,6 +61,17 @@ def load_tuning_config(path: str | Path = DEFAULT_CONFIG) -> dict[str, Any]:
             raise ValueError("Learning-rate bounds are invalid")
         if float(candidate["weight_decay"]) < 0.0:
             raise ValueError("Weight decay must be nonnegative")
+        loss_family = str(candidate.get("loss_family", "pinball")).lower()
+        if loss_family not in {"pinball", "huber", "softplus"}:
+            raise ValueError("Unknown E2E loss family")
+        smoothing = candidate.get("smoothing")
+        if loss_family != "pinball" and (smoothing is None or float(smoothing) <= 0.0):
+            raise ValueError("Smooth losses require a positive smoothing scale")
+        widths = [candidate.get(name, candidate["width"]) for name in ("patient_width", "day_width", "fusion_width")]
+        if min(map(int, widths)) <= 0:
+            raise ValueError("All architecture widths must be positive")
+        if not 0.0 <= float(candidate.get("dropout", 0.0)) < 1.0:
+            raise ValueError("Dropout must lie in [0, 1)")
     if len(set(ids)) != len(ids) or BASELINE_ID not in ids:
         raise ValueError("Candidate identifiers must be unique and include T00-base")
     seeds = list(map(int, config["confirm_seeds"]))
@@ -96,6 +107,17 @@ def _trial_config(base: Mapping[str, Any], tuning: Mapping[str, Any], candidate:
         }
     )
     config["models"]["hidden_width"] = int(candidate["width"])
+    config["models"]["e2e_set"] = {
+        "patient_width": int(candidate.get("patient_width", candidate["width"])),
+        "day_width": int(candidate.get("day_width", candidate["width"])),
+        "fusion_width": int(candidate.get("fusion_width", candidate["width"])),
+        "layer_norm": bool(candidate.get("layer_norm", False)),
+        "dropout": float(candidate.get("dropout", 0.0)),
+    }
+    config["training"]["e2e_loss"] = {
+        "family": str(candidate.get("loss_family", "pinball")),
+        "smoothing": candidate.get("smoothing"),
+    }
     config["output_root"] = str(Path(tuning["output_root"]) / "trials" / str(candidate["id"]))
     public = {key: item for key, item in config.items() if not str(key).startswith("_")}
     config["_fingerprint"] = canonical_hash(public)
@@ -169,7 +191,7 @@ def _evaluate_candidate(
         target=float(base["decision"]["target_inventory"]),
     )
     row = evaluation["summary"].loc[evaluation["summary"]["method"].eq(METHOD)].iloc[0].to_dict()
-    row.update({field: candidate[field] for field in REQUIRED_FIELDS})
+    row.update(dict(candidate))
     seed_rows = evaluation["seed_metrics"].loc[evaluation["seed_metrics"]["method"].eq(METHOD)].copy()
     seed_rows["candidate"] = str(candidate["id"])
     seed_rows["seed"] = list(map(int, seeds))

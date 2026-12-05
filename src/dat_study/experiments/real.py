@@ -31,7 +31,7 @@ from ..io import (
     valid_prediction,
 )
 from ..metrics import evaluate_predictions
-from e2e import build_e2e_nn, build_e2e_set, fit_linear_e2e, pinball_loss
+from e2e import build_e2e_nn, build_e2e_set, fit_linear_e2e, quantile_loss
 from pto import (
     FlatPTO,
     build_pto_nn,
@@ -267,8 +267,17 @@ def _model(method: str, train: RealSplit, config: Mapping[str, Any]) -> nn.Modul
     if method == "E2E-NN":
         return build_e2e_nn(train.aggregate.shape[1], width=width, initial_quantile=initial_quantile)
     if method == "E2E-Set":
+        architecture = config["models"].get("e2e_set", {})
         return build_e2e_set(
-            train.day.shape[1], train.patients.shape[2], width=width, initial_quantile=initial_quantile
+            train.day.shape[1],
+            train.patients.shape[2],
+            width=width,
+            initial_quantile=initial_quantile,
+            patient_width=architecture.get("patient_width"),
+            day_width=architecture.get("day_width"),
+            fusion_width=architecture.get("fusion_width"),
+            layer_norm=bool(architecture.get("layer_norm", False)),
+            dropout=float(architecture.get("dropout", 0.0)),
         )
     if method == "PTO-NN":
         return build_pto_nn(
@@ -349,7 +358,14 @@ def _fit_neural(
         optimizer.zero_grad(set_to_none=True)
         output = _forward(model, method, tensors, index)
         if method.startswith("E2E"):
-            loss = pinball_loss(output, tensors["demand"][index], float(config["decision"]["tau"]))
+            loss_settings = settings.get("e2e_loss", {"family": "pinball"})
+            loss = quantile_loss(
+                output,
+                tensors["demand"][index],
+                float(config["decision"]["tau"]),
+                family=str(loss_settings.get("family", "pinball")),
+                smoothing=loss_settings.get("smoothing"),
+            )
         elif method.startswith("PTO"):
             loss = model.nll(output, tensors["demand"][index])
         else:

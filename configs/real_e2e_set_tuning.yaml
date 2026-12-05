@@ -4,9 +4,9 @@ base_config: real.yaml
 output_root: outputs/tuning/e2e_set_2019_v1
 screen_seed: 20261130
 confirm_seeds: [20261130, 20261131, 20261132, 20261133, 20261134]
-confirm_anchors: [T00-base, T16-width8, T36-w8-steps600]
-confirm_pool: [T40-w8-steps500, T41-w8-steps550, T42-w8-steps650, T43-w8-steps700, T44-w8-s600-lr8e-4, T45-w8-s600-lr9e-4, T46-w8-s600-lr1p1e-3, T47-w8-s600-lr1p2e-3, T48-w8-s600-warm0, T49-w8-s600-warm20, T50-w8-s600-warm60, T51-w8-s600-wd0]
-confirm_top_k: 3
+confirm_anchors: [T00-base, T36-w8-steps600, T58-soft1, T71-soft3]
+confirm_pool: [T77-soft2p5, T78-soft3p5, T79-soft4, T80-soft5, T81-soft7, T82-soft10]
+confirm_top_k: 4
 selection_metric: P
 
 candidates:
@@ -62,3 +62,34 @@ candidates:
   - {id: T49-w8-s600-warm20, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 20}
   - {id: T50-w8-s600-warm60, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 60}
   - {id: T51-w8-s600-wd0, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0, batch_size: 64, steps: 600, warmup_steps: 38}
+  - {id: T52-huber025, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: huber, smoothing: 0.25}
+  - {id: T53-huber05, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: huber, smoothing: 0.5}
+  - {id: T54-huber1, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: huber, smoothing: 1.0}
+  - {id: T55-huber2, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: huber, smoothing: 2.0}
+  - {id: T56-soft025, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 0.25}
+  - {id: T57-soft05, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 0.5}
+  - {id: T58-soft1, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 1.0}
+  - {id: T59-p4-d8-f8, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, patient_width: 4, day_width: 8, fusion_width: 8}
+  - {id: T60-p8-d4-f8, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, patient_width: 8, day_width: 4, fusion_width: 8}
+  - {id: T61-p8-d8-f4, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, patient_width: 8, day_width: 8, fusion_width: 4}
+  - {id: T62-p16-d8-f8, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, patient_width: 16, day_width: 8, fusion_width: 8}
+  - {id: T63-p8-d16-f8, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, patient_width: 8, day_width: 16, fusion_width: 8}
+  - {id: T64-p8-d8-f16, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, patient_width: 8, day_width: 8, fusion_width: 16}
+  - {id: T65-layernorm, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, layer_norm: true}
+  - {id: T66-dropout05, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, dropout: 0.05}
+  - {id: T67-dropout10, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, dropout: 0.10}
+  - {id: T68-ln-drop05, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, layer_norm: true, dropout: 0.05}
+  - {id: T69-soft1p5, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 1.5}
+  - {id: T70-soft2, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 2.0}
+  - {id: T71-soft3, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 3.0}
+  - {id: T72-soft1-f12, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, fusion_width: 12, loss_family: softplus, smoothing: 1.0}
+  - {id: T73-soft1-f16, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, fusion_width: 16, loss_family: softplus, smoothing: 1.0}
+  - {id: T74-soft1-warm60, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 60, loss_family: softplus, smoothing: 1.0}
+  - {id: T75-soft1-lr1p1e-3, width: 8, peak_lr: 0.0011, min_lr: 0.00011, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 1.0}
+  - {id: T76-soft1-f16-warm60, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 60, fusion_width: 16, loss_family: softplus, smoothing: 1.0}
+  - {id: T77-soft2p5, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 2.5}
+  - {id: T78-soft3p5, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 3.5}
+  - {id: T79-soft4, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 4.0}
+  - {id: T80-soft5, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 5.0}
+  - {id: T81-soft7, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 7.0}
+  - {id: T82-soft10, width: 8, peak_lr: 0.001, min_lr: 0.0001, weight_decay: 0.0001, batch_size: 64, steps: 600, warmup_steps: 38, loss_family: softplus, smoothing: 10.0}

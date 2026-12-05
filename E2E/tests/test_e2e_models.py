@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from e2e import build_e2e_nn, build_e2e_set, fit_linear_e2e, pinball_loss
+from e2e import build_e2e_nn, build_e2e_set, fit_linear_e2e, pinball_loss, quantile_loss
 
 
 def test_linear_nn_and_set_contracts():
@@ -24,3 +24,31 @@ def test_linear_nn_and_set_contracts():
         first = set_model(day, patients, mask)
         second = set_model(day, patients[:, permutation], mask[:, permutation])
     torch.testing.assert_close(first, second)
+
+
+def test_smooth_losses_and_flexible_set_architecture():
+    prediction = torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
+    target = torch.tensor([2.0, 1.0, 4.0])
+    losses = [
+        quantile_loss(prediction, target, 0.9, family="huber", smoothing=0.5),
+        quantile_loss(prediction, target, 0.9, family="softplus", smoothing=0.5),
+    ]
+    assert all(torch.isfinite(loss) and loss > 0.0 for loss in losses)
+    sum(losses).backward()
+    assert torch.isfinite(prediction.grad).all()
+
+    model = build_e2e_set(
+        3,
+        5,
+        width=8,
+        patient_width=4,
+        day_width=6,
+        fusion_width=10,
+        layer_norm=True,
+        dropout=0.05,
+    ).eval()
+    day = torch.randn(2, 3)
+    patients = torch.randn(2, 4, 5)
+    mask = torch.ones(2, 4, dtype=torch.bool)
+    with torch.inference_mode():
+        assert model(day, patients, mask).shape == (2,)

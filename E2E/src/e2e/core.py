@@ -15,6 +15,7 @@ import numpy as np
 import torch
 from sklearn.linear_model import QuantileRegressor
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 
 def pinball_loss(prediction: Tensor, target: Tensor, tau: float) -> Tensor:
@@ -24,6 +25,53 @@ def pinball_loss(prediction: Tensor, target: Tensor, tau: float) -> Tensor:
         raise ValueError("tau must lie strictly between zero and one")
     residual = target - prediction
     return torch.maximum(float(tau) * residual, (float(tau) - 1.0) * residual).mean()
+
+
+def huberized_pinball_loss(prediction: Tensor, target: Tensor, tau: float, delta: float) -> Tensor:
+    """Smooth the absolute-value kink in pinball loss with a Huber envelope."""
+
+    if not 0.0 < float(tau) < 1.0 or float(delta) <= 0.0:
+        raise ValueError("tau and delta are invalid")
+    residual = target - prediction
+    magnitude = residual.abs()
+    smooth_absolute = torch.where(
+        magnitude <= float(delta),
+        0.5 * magnitude.square() / float(delta),
+        magnitude - 0.5 * float(delta),
+    )
+    weight = torch.where(residual >= 0.0, float(tau), 1.0 - float(tau))
+    return (weight * smooth_absolute).mean()
+
+
+def softplus_pinball_loss(prediction: Tensor, target: Tensor, tau: float, temperature: float) -> Tensor:
+    """Use a softplus approximation of the positive part in pinball loss."""
+
+    if not 0.0 < float(tau) < 1.0 or float(temperature) <= 0.0:
+        raise ValueError("tau and temperature are invalid")
+    residual = target - prediction
+    return (float(tau) * residual + float(temperature) * F.softplus(-residual / float(temperature))).mean()
+
+
+def quantile_loss(
+    prediction: Tensor,
+    target: Tensor,
+    tau: float,
+    *,
+    family: str = "pinball",
+    smoothing: float | None = None,
+) -> Tensor:
+    """Dispatch among exact and smooth quantile-loss families."""
+
+    name = str(family).lower()
+    if name == "pinball":
+        return pinball_loss(prediction, target, tau)
+    if smoothing is None:
+        raise ValueError(f"{name} loss requires a smoothing scale")
+    if name == "huber":
+        return huberized_pinball_loss(prediction, target, tau, smoothing)
+    if name == "softplus":
+        return softplus_pinball_loss(prediction, target, tau, smoothing)
+    raise ValueError(f"Unknown quantile-loss family: {family}")
 
 
 def fit_linear_e2e(
@@ -74,29 +122,59 @@ class TabularBackbone(nn.Module):
 class SetBackbone(nn.Module):
     """DeepSets mean-pooling backbone with a separate day-state encoder."""
 
-    def __init__(self, day_dim: int, patient_dim: int, width: int = 32) -> None:
+    def __init__(
+        self,
+        day_dim: int,
+        patient_dim: int,
+        width: int = 32,
+        *,
+        patient_width: int | None = None,
+        day_width: int | None = None,
+        fusion_width: int | None = None,
+        layer_norm: bool = False,
+        dropout: float = 0.0,
+    ) -> None:
         super().__init__()
         if min(int(day_dim), int(patient_dim), int(width)) <= 0:
             raise ValueError("day_dim, patient_dim and width must be positive")
+        if not 0.0 <= float(dropout) < 1.0:
+            raise ValueError("dropout must lie in [0, 1)")
         self.day_dim = int(day_dim)
         self.patient_dim = int(patient_dim)
-        self.output_dim = int(width)
-        self.patient_encoder = nn.Sequential(
-            nn.Linear(self.patient_dim, self.output_dim),
-            nn.ReLU(),
-            nn.Linear(self.output_dim, self.output_dim),
-        )
-        self.day_encoder = nn.Sequential(
-            nn.Linear(self.day_dim, self.output_dim),
-            nn.ReLU(),
-            nn.Linear(self.output_dim, self.output_dim),
-        )
-        self.fusion = nn.Sequential(
-            nn.Linear(2 * self.output_dim, 2 * self.output_dim),
-            nn.ReLU(),
-            nn.Linear(2 * self.output_dim, self.output_dim),
-            nn.ReLU(),
-        )
+        self.patient_width = int(patient_width if patient_width is not None else width)
+        self.day_width = int(day_width if day_width is not None else width)
+        self.output_dim = int(fusion_width if fusion_width is not None else width)
+        if min(self.patient_width, self.day_width, self.output_dim) <= 0:
+            raise ValueError("All representation widths must be positive")
+
+        def encoder(input_dim: int, output_dim: int) -> nn.Sequential:
+            layers: list[nn.Module] = [nn.Linear(input_dim, output_dim)]
+            if layer_norm:
+                layers.append(nn.LayerNorm(output_dim))
+            layers.append(nn.ReLU())
+            if dropout:
+                layers.append(nn.Dropout(float(dropout)))
+            layers.append(nn.Linear(output_dim, output_dim))
+            if layer_norm:
+                layers.append(nn.LayerNorm(output_dim))
+            return nn.Sequential(*layers)
+
+        self.patient_encoder = encoder(self.patient_dim, self.patient_width)
+        self.day_encoder = encoder(self.day_dim, self.day_width)
+        fusion_hidden = 2 * self.output_dim
+        fusion_layers: list[nn.Module] = [nn.Linear(self.patient_width + self.day_width, fusion_hidden)]
+        if layer_norm:
+            fusion_layers.append(nn.LayerNorm(fusion_hidden))
+        fusion_layers.append(nn.ReLU())
+        if dropout:
+            fusion_layers.append(nn.Dropout(float(dropout)))
+        fusion_layers.append(nn.Linear(fusion_hidden, self.output_dim))
+        if layer_norm:
+            fusion_layers.append(nn.LayerNorm(self.output_dim))
+        fusion_layers.append(nn.ReLU())
+        if dropout:
+            fusion_layers.append(nn.Dropout(float(dropout)))
+        self.fusion = nn.Sequential(*fusion_layers)
 
     def pool(self, patients: Tensor, mask: Tensor) -> Tensor:
         if patients.ndim != 3 or patients.shape[-1] != self.patient_dim:
@@ -104,7 +182,7 @@ class SetBackbone(nn.Module):
         if mask.shape != patients.shape[:2] or mask.dtype != torch.bool:
             raise ValueError("mask must be boolean with shape [batch, patients]")
         if patients.shape[1] == 0:
-            return patients.new_zeros((patients.shape[0], self.output_dim))
+            return patients.new_zeros((patients.shape[0], self.patient_width))
         encoded = self.patient_encoder(patients)
         valid = mask.to(encoded.dtype).unsqueeze(-1)
         pooled = (encoded * valid).sum(dim=1) / valid.sum(dim=1).clamp_min(1.0)
@@ -148,8 +226,25 @@ def build_e2e_set(
     *,
     width: int = 32,
     initial_quantile: float | None = None,
+    patient_width: int | None = None,
+    day_width: int | None = None,
+    fusion_width: int | None = None,
+    layer_norm: bool = False,
+    dropout: float = 0.0,
 ) -> E2ERegressor:
-    return E2ERegressor(SetBackbone(day_dim, patient_dim, width), initial_quantile)
+    return E2ERegressor(
+        SetBackbone(
+            day_dim,
+            patient_dim,
+            width,
+            patient_width=patient_width,
+            day_width=day_width,
+            fusion_width=fusion_width,
+            layer_norm=layer_norm,
+            dropout=dropout,
+        ),
+        initial_quantile,
+    )
 
 
 __all__ = [
@@ -159,5 +254,8 @@ __all__ = [
     "build_e2e_nn",
     "build_e2e_set",
     "fit_linear_e2e",
+    "huberized_pinball_loss",
     "pinball_loss",
+    "quantile_loss",
+    "softplus_pinball_loss",
 ]
